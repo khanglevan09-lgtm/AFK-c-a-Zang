@@ -27,54 +27,51 @@ class BotInstance {
     this.id = id;
     this.username = config.username || `Bot_${id}`;
     this.password = config.password || 'YourPasswordHere';
-    this.host = config.host || 'vangioinetwork.xyz';
+    this.host = config.host || 'mc.example.com';
     this.port = parseInt(config.port) || 25565;
-    this.proxy = config.proxy || ''; // ip:port hoặc user:pass@ip:port (SOCKS5)
+    this.proxy = config.proxy || '';
 
-    // Trạng thái các công tắc điều khiển (Đã xóa afkmode, quylay, dinhthan, quanghao)
     this.toggles = {
       thien: false,
-      ngoi: false,          // Ngồi / Rón rén (Sneak chuẩn xác)
+      ngoi: false,
       attackLeft: false,
       attackRight: false,
-      skill1: false,        // /kinang_1 (lặp 10s)
-      skill2: false,        // /kinang_2 (lặp 10s)
-      skill3: false,        // /kinang_3 (lặp 10s)
-      fightSkill1: false,   // /fightingskill_1 (lặp 10s)
-      fightSkill2: false,   // /fightingskill_2 (lặp 10s)
-      fightSkill3: false    // /fightingskill_3 (lặp 10s)
+      skill1: false,
+      skill2: false,
+      skill3: false,
+      fightSkill1: false,
+      fightSkill2: false,
+      fightSkill3: false
     };
 
-    // Cấu hình tốc độ & Hotbar
     this.attackLeftIntervalMs = 500;
     this.attackRightIntervalMs = 500;
     this.hotbarEnabled = [false, false, false, false, false, false, false, false, false];
     this.hotbarHoldDurationSec = 5;
     this.currentHotbarCycleIndex = 0;
 
-    // Trạng thái kết nối & Reconnect 3 tầng
     this.bot = null;
     this.isManualStopped = false;
     this.isFirstSpawn = true;
     this.statusText = 'KHỞI TẠO';
-    this.statusType = 'off'; // 'on', 'off', 'pause', 'sleep'
+    this.statusType = 'off';
 
-    // Biến theo dõi Reconnect 3 tầng
-    this.reconnectStage = 1;         // 1: Nhanh, 2: Vượt kẹt 45s, 3: Nghỉ 2 phút
+    // Reconnect 3 tầng
+    this.reconnectStage = 1;
     this.stage1Attempts = 0;
     this.stage2Attempts = 0;
     this.disconnectStartTime = null;
     this.nextActionTimestamp = 0;
 
-    // Hàng đợi gửi lệnh chống nghẽn packet
-    this.commandQueue = [];
+    // Hàng đợi ưu tiên cho Chat Thủ Công & Hàng đợi tự động
+    this.priorityQueue = [];
+    this.autoQueue = [];
     this.isProcessingQueue = false;
 
     this.timers = {
       reconnect: null,
       sleep2Min: null,
       action: null,
-      antiAfk: null,
       ramGc: null,
       posCheck: null,
       watchdog: null,
@@ -88,12 +85,7 @@ class BotInstance {
     this.intervals = {
       attackLeft: null,
       attackRight: null,
-      skill1: null,
-      skill2: null,
-      skill3: null,
-      fightSkill1: null,
-      fightSkill2: null,
-      fightSkill3: null,
+      skillMaster10s: null,
       hotbar: null
     };
 
@@ -110,7 +102,7 @@ class BotInstance {
 
   addChatLog(msg) {
     this.chatLogs.unshift(`[${getVNTime()}] ${msg}`);
-    if (this.chatLogs.length > 35) this.chatLogs.pop();
+    if (this.chatLogs.length > 40) this.chatLogs.pop();
   }
 
   addErrorLog(type, details) {
@@ -120,7 +112,7 @@ class BotInstance {
 
   addMentionLog(msg) {
     this.mentionLogs.unshift({ time: getVNTime(), text: msg });
-    if (this.mentionLogs.length > 20) this.mentionLogs.pop();
+    if (this.mentionLogs.length > 25) this.mentionLogs.pop();
   }
 
   getHeldItemName() {
@@ -129,36 +121,54 @@ class BotInstance {
     return item.customName || item.displayName || item.name || 'Vật phẩm';
   }
 
-  // Hàng đợi lệnh an toàn: Tránh gửi dồn dập làm server trễ hoặc kick
+  // Gửi chat/lệnh với phân luồng ưu tiên: thủ công đi trước, auto đi sau
   enqueueChat(msg, isSystemAuto = true) {
     if (!msg || this.isManualStopped) return;
     if (!this.bot || !this.bot._client || this.bot._client.state !== 'play') return;
 
-    this.commandQueue.push({ msg, isSystemAuto });
+    const payload = { msg: String(msg).trim(), isSystemAuto };
+    if (!payload.msg) return;
+
+    if (!isSystemAuto) {
+      // Lệnh/chat thủ công luôn đẩy lên đầu hàng đợi ưu tiên
+      this.priorityQueue.unshift(payload);
+    } else {
+      // Tránh dồn trùng lặp lệnh skill khi hàng đợi tự động đang còn
+      if (this.autoQueue.length < 6) {
+        this.autoQueue.push(payload);
+      }
+    }
     this.processCommandQueue();
   }
 
   processCommandQueue() {
-    if (this.isProcessingQueue || this.commandQueue.length === 0) return;
-    this.isProcessingQueue = true;
+    if (this.isProcessingQueue) return;
 
-    const item = this.commandQueue.shift();
+    const nextItem = this.priorityQueue.length > 0
+      ? this.priorityQueue.shift()
+      : this.autoQueue.shift();
+
+    if (!nextItem) return;
+
+    this.isProcessingQueue = true;
     if (this.bot && this.bot._client && this.bot._client.state === 'play' && !this.isManualStopped) {
       try {
-        this.bot.chat(item.msg);
-        this.addChatLog(item.isSystemAuto ? `[AUTO]: ${item.msg}` : `[ADMIN]: ${item.msg}`);
+        this.bot.chat(nextItem.msg);
+        if (!nextItem.isSystemAuto) {
+          this.addChatLog(`[ADMIN]: ${nextItem.msg}`);
+        }
       } catch (e) {
         this.addErrorLog('Lỗi Gửi Lệnh', e.message);
       }
     }
 
+    const delayMs = this.priorityQueue.length > 0 ? 220 : 450;
     this.timers.queue = setTimeout(() => {
       this.isProcessingQueue = false;
       this.processCommandQueue();
-    }, 350);
+    }, delayMs);
   }
 
-  // Áp dụng trạng thái Ngồi (Sneak) chuẩn xác theo công tắc
   syncSneakState() {
     if (!this.bot || !this.bot.entity || !this.bot._client || this.bot._client.state !== 'play') return;
     try {
@@ -181,10 +191,8 @@ class BotInstance {
       return;
     }
 
-    // 1. Đồng bộ trạng thái Ngồi / Rón rén (Chỉ bật khi toggles.ngoi = true, tắt hẳn khi false)
     this.syncSneakState();
 
-    // 2. Đánh trái liên tục
     if (this.toggles.attackLeft) {
       this.intervals.attackLeft = setInterval(() => {
         if (this.bot && this.bot.entity && this.bot._client?.state === 'play' && !this.isManualStopped) {
@@ -193,7 +201,6 @@ class BotInstance {
       }, this.attackLeftIntervalMs);
     }
 
-    // 3. Đánh phải liên tục
     if (this.toggles.attackRight) {
       this.intervals.attackRight = setInterval(() => {
         if (this.bot && this.bot.entity && this.bot._client?.state === 'play' && !this.isManualStopped) {
@@ -202,41 +209,23 @@ class BotInstance {
       }, this.attackRightIntervalMs);
     }
 
-    // 4. Bộ lệnh Kỹ Năng cũ (/kinang_1, 2, 3) lặp lại mỗi 10s
-    if (this.toggles.skill1) {
-      this.intervals.skill1 = setInterval(() => {
-        if (this.toggles.skill1) this.enqueueChat('/kinang_1', true);
-      }, 10000);
-    }
-    if (this.toggles.skill2) {
-      this.intervals.skill2 = setInterval(() => {
-        if (this.toggles.skill2) this.enqueueChat('/kinang_2', true);
-      }, 10000);
-    }
-    if (this.toggles.skill3) {
-      this.intervals.skill3 = setInterval(() => {
-        if (this.toggles.skill3) this.enqueueChat('/kinang_3', true);
-      }, 10000);
-    }
+    // Gom toàn bộ kỹ năng lặp 10s vào 1 vòng lặp duy nhất để giảm tải event loop
+    const hasAnySkill =
+      this.toggles.skill1 || this.toggles.skill2 || this.toggles.skill3 ||
+      this.toggles.fightSkill1 || this.toggles.fightSkill2 || this.toggles.fightSkill3;
 
-    // 5. Bộ lệnh Fighting Skill mới (/fightingskill_1, 2, 3) lặp lại mỗi 10s
-    if (this.toggles.fightSkill1) {
-      this.intervals.fightSkill1 = setInterval(() => {
+    if (hasAnySkill) {
+      this.intervals.skillMaster10s = setInterval(() => {
+        if (!this.bot || this.bot._client?.state !== 'play' || this.isManualStopped) return;
+        if (this.toggles.skill1) this.enqueueChat('/kinang_1', true);
+        if (this.toggles.skill2) this.enqueueChat('/kinang_2', true);
+        if (this.toggles.skill3) this.enqueueChat('/kinang_3', true);
         if (this.toggles.fightSkill1) this.enqueueChat('/fightingskill_1', true);
-      }, 10000);
-    }
-    if (this.toggles.fightSkill2) {
-      this.intervals.fightSkill2 = setInterval(() => {
         if (this.toggles.fightSkill2) this.enqueueChat('/fightingskill_2', true);
-      }, 10000);
-    }
-    if (this.toggles.fightSkill3) {
-      this.intervals.fightSkill3 = setInterval(() => {
         if (this.toggles.fightSkill3) this.enqueueChat('/fightingskill_3', true);
       }, 10000);
     }
 
-    // 6. Luân chuyển ô Hotbar
     const activeSlots = this.hotbarEnabled.map((enabled, idx) => enabled ? idx : -1).filter(idx => idx !== -1);
     if (activeSlots.length === 1) {
       try { this.bot.setQuickBarSlot(activeSlots[0]); } catch (e) {}
@@ -252,12 +241,13 @@ class BotInstance {
 
   cleanupSocketOnly() {
     this.stopFeatureLoops();
-    this.commandQueue = [];
+    this.priorityQueue = [];
+    this.autoQueue = [];
     this.isProcessingQueue = false;
     this.currentCoords = 'Đang xác định...';
     this.currentPing = 0;
 
-    const timerKeysToClear = ['action', 'antiAfk', 'ramGc', 'posCheck', 'watchdog', 'ping', 'login1', 'login2', 'respawn', 'queue'];
+    const timerKeysToClear = ['action', 'ramGc', 'posCheck', 'watchdog', 'ping', 'login1', 'login2', 'respawn', 'queue'];
     timerKeysToClear.forEach(k => {
       if (this.timers[k]) {
         clearTimeout(this.timers[k]);
@@ -293,7 +283,6 @@ class BotInstance {
     this.cleanupSocketOnly();
   }
 
-  // Hành động nhẹ chống kick AFK (Đã loại bỏ hoàn toàn sneak để không gây lỗi nút Ngồi)
   scheduleNextAction() {
     if (this.timers.action) clearTimeout(this.timers.action);
     if (this.isManualStopped || !this.bot || !this.bot.entity || !this.bot._client) return;
@@ -306,25 +295,7 @@ class BotInstance {
       this.syncSneakState();
     } catch (e) {}
 
-    this.timers.action = setTimeout(() => this.scheduleNextAction(), Math.floor(8000 + Math.random() * 5000));
-  }
-
-  scheduleRandomRotation() {
-    if (this.timers.antiAfk) clearTimeout(this.timers.antiAfk);
-    if (this.isManualStopped) return;
-
-    this.timers.antiAfk = setTimeout(() => {
-      if (this.bot && this.bot.entity && this.bot.health > 0 && this.bot._client?.state === 'play') {
-        try {
-          this.bot.look(
-            this.bot.entity.yaw + (Math.random() - 0.5) * 0.25,
-            this.bot.entity.pitch + (Math.random() - 0.5) * 0.1,
-            true
-          );
-        } catch (e) {}
-      }
-      this.scheduleRandomRotation();
-    }, Math.floor(15000 + Math.random() * 15000));
+    this.timers.action = setTimeout(() => this.scheduleNextAction(), 15000);
   }
 
   executeActiveFeaturesOnSpawn() {
@@ -360,11 +331,10 @@ class BotInstance {
       hideErrors: true,
       checkTimeoutInterval: 45 * 1000,
       keepAlive: true,
-      physicsEnabled: true,
+      physicsEnabled: false, // Giảm tải CPU & ping khi chạy đa bot trên Render Free
       viewDistance: 'tiny'
     };
 
-    // Gán SOCKS5 Proxy riêng cho từng Bot để tránh trùng IP
     if (this.proxy && this.proxy.trim() !== '') {
       options.connect = (client) => {
         let proxyHost = this.proxy.trim();
@@ -391,10 +361,10 @@ class BotInstance {
             proxy: { host: proxyHost, port: proxyPort, type: 5, userId: proxyUser, password: proxyPass },
             command: 'connect',
             destination: { host: this.host, port: this.port },
-            timeout: 15000
+            timeout: 12000
           }, (err, info) => {
             if (err) {
-              this.addErrorLog('Lỗi Proxy', err.message);
+              this.addErrorLog('Proxy Error', err.message);
               client.emit('error', err);
               return;
             }
@@ -402,7 +372,7 @@ class BotInstance {
             client.emit('connect');
           });
         } catch (parseErr) {
-          this.addErrorLog('Lỗi Cấu Hình Proxy', parseErr.message);
+          this.addErrorLog('Proxy Parse Error', parseErr.message);
           client.emit('error', parseErr);
         }
       };
@@ -415,7 +385,7 @@ class BotInstance {
       if (this.bot._client) {
         this.bot._client.setMaxListeners(0);
         this.bot._client.on('error', (err) => {
-          this.addErrorLog('Socket Error', err.message || err.code || 'Lỗi kết nối TCP');
+          this.addErrorLog('Socket Error', err.message || err.code || 'Lỗi TCP');
         });
       }
     } catch (err) {
@@ -425,7 +395,6 @@ class BotInstance {
     }
 
     this.bot.on('spawn', () => {
-      // KẾT NỐI THÀNH CÔNG -> RESET TOÀN BỘ BỘ ĐẾM RECONNECT 3 TẦNG
       this.statusType = 'on';
       this.statusText = 'ONLINE';
       this.reconnectStage = 1;
@@ -440,7 +409,7 @@ class BotInstance {
 
         this.timers.login1 = setTimeout(() => {
           if (this.bot && this.bot._client && !this.isManualStopped) {
-            this.enqueueChat(`/l ${this.password}`, true);
+            this.enqueueChat(`/l ${this.password}`, false);
           }
         }, 3000);
 
@@ -448,46 +417,43 @@ class BotInstance {
           if (this.bot && this.bot.entity && this.bot._client && !this.isManualStopped) {
             this.executeActiveFeaturesOnSpawn();
             this.scheduleNextAction();
-            this.scheduleRandomRotation();
           }
         }, 6500);
 
-        // Dọn dẹp Entity xung quanh mỗi 12s để giữ RAM thấp
         this.timers.ramGc = setInterval(() => {
           if (this.bot && this.bot.entities) {
             const myPos = this.bot.entity ? this.bot.entity.position : null;
             Object.keys(this.bot.entities).forEach(id => {
               const ent = this.bot.entities[id];
-              if (!ent || !myPos || (ent.position && ent.position.distanceTo(myPos) > 8) || ent.id !== this.bot.entity?.id) {
+              if (!ent || !myPos || (ent.position && ent.position.distanceTo(myPos) > 6) || ent.id !== this.bot.entity?.id) {
                 delete this.bot.entities[id];
               }
             });
           }
           if (global.gc) { try { global.gc(); } catch (e) {} }
-        }, 12000);
+        }, 20000);
 
         this.timers.ping = setInterval(() => {
           if (this.bot && this.bot.player) {
             this.currentPing = this.bot.player.ping || 0;
           }
-        }, 8000);
+        }, 10000);
 
         this.timers.posCheck = setInterval(() => {
           if (this.bot && this.bot.entity && this.bot.entity.position) {
             const pos = this.bot.entity.position;
             this.currentCoords = `X:${pos.x.toFixed(0)} Y:${pos.y.toFixed(0)} Z:${pos.z.toFixed(0)}`;
           }
-        }, 5000);
+        }, 8000);
 
-        // Watchdog phát hiện kẹt packet thế giới > 35s
         this.timers.watchdog = setInterval(() => {
           if (!this.bot || this.isManualStopped) return;
-          if (Date.now() - this.lastActionTime > 20000) this.scheduleNextAction();
+          if (Date.now() - this.lastActionTime > 25000) this.scheduleNextAction();
 
           if (this.bot.time) {
             if (this.bot.time.age === this.lastTimeAge) {
               if (Date.now() - this.lastTimeAgeUpdate > 35000) {
-                this.addErrorLog('Watchdog', 'Phát hiện kẹt packet > 35s. Chủ động ngắt kết nối...');
+                this.addErrorLog('Watchdog', 'Kẹt packet > 35s. Đang ngắt kết nối...');
                 this.handleReconnect('Kẹt packet');
               }
             } else {
@@ -495,7 +461,7 @@ class BotInstance {
               this.lastTimeAgeUpdate = Date.now();
             }
           }
-        }, 10000);
+        }, 12000);
       }
     });
 
@@ -520,9 +486,11 @@ class BotInstance {
         if (!text) return;
         const lowerText = text.toLowerCase();
 
-        if (lowerText.includes(this.username.toLowerCase())) {
+        const aliases = [this.username.toLowerCase(), 'zang', 'kiru'].filter(Boolean);
+        if (aliases.some(alias => lowerText.includes(alias))) {
           this.addMentionLog(text);
         }
+
         if (text.includes('█') || lowerText.includes('hồi chiêu') || lowerText.includes('cooldown')) return;
         this.addChatLog(text);
       } catch (e) {}
@@ -544,9 +512,6 @@ class BotInstance {
     });
   }
 
-  // ==========================================================================
-  // CƠ CHẾ RECONNECT 3 TẦNG CHỐNG KẸT PACKET 45S & NGỦ ĐÔNG 2 PHÚT
-  // ==========================================================================
   handleReconnect(reason = '') {
     if (this.isManualStopped) return;
     if (this.timers.reconnect || this.timers.sleep2Min) return;
@@ -563,32 +528,32 @@ class BotInstance {
                            reasonLower.includes('already') ||
                            reasonLower.includes('lưu dữ liệu') ||
                            reasonLower.includes('packet') ||
-                           reasonLower.includes('time out');
+                           reasonLower.includes('time out') ||
+                           reasonLower.includes('econnreset');
 
-    // TẦNG 3 (PHƯƠNG ÁN CỦA BẠN): Cứ mỗi 2 phút không thể kết nối -> Tắt bot 2p, sau 2p bật lại (giữ nguyên setting)
+    // TẦNG 3: Cứ mỗi 2 phút không thể kết nối -> Tắt bot 2p, sau 2p bật lại (giữ nguyên setting)
     if (elapsedSinceDisconnect >= 120000 || (this.reconnectStage === 2 && this.stage2Attempts >= 2)) {
       this.reconnectStage = 3;
       this.statusType = 'sleep';
       this.statusText = 'TẦNG 3: TẮT BOT NGHỈ 2 PHÚT';
       this.nextActionTimestamp = Date.now() + 120000;
-      this.addErrorLog('Reconnect Tầng 3', 'Không vào được sau 2p. Tắt hoàn toàn bot nghỉ 2 phút (giữ nguyên setting)...');
+      this.addErrorLog('Reconnect Tầng 3', 'Tắt bot nghỉ 2 phút (giữ nguyên setting), sau đó tự bật lại...');
 
       this.timers.sleep2Min = setTimeout(() => {
         this.timers.sleep2Min = null;
         if (this.isManualStopped) return;
 
-        // Hết 2 phút nghỉ -> Bật lại bot thử kết nối trong cửa sổ 2 phút tiếp theo
         this.disconnectStartTime = Date.now();
         this.stage1Attempts = 0;
         this.stage2Attempts = 0;
         this.reconnectStage = 1;
-        this.addErrorLog('Reconnect Tầng 3', 'Hết 2 phút nghỉ. Đang bật lại bot để kết nối server...');
+        this.addErrorLog('Reconnect Tầng 3', 'Hết 2 phút nghỉ. Đang bật lại bot...');
         this.connect();
       }, 120000);
       return;
     }
 
-    // TẦNG 2 (VƯỢT KẸT PACKET 45S): Chờ 48 giây để server tự timeout session cũ
+    // TẦNG 2: Chờ 48s vượt ngưỡng kẹt packet 45s
     if (isSessionStuck || this.stage1Attempts >= 3) {
       this.reconnectStage = 2;
       this.stage2Attempts++;
@@ -596,7 +561,7 @@ class BotInstance {
       this.statusType = 'off';
       this.statusText = `TẦNG 2: CHỜ XẢ KẸT PACKET (${Math.round(waitMs / 1000)}s)`;
       this.nextActionTimestamp = Date.now() + waitMs;
-      this.addErrorLog('Reconnect Tầng 2', `Nghi kẹt session/packet. Chờ 48s vượt ngưỡng timeout server (Lần ${this.stage2Attempts})...`);
+      this.addErrorLog('Reconnect Tầng 2', `Chờ 48s tránh kẹt packet/session (Lần ${this.stage2Attempts})...`);
 
       this.timers.reconnect = setTimeout(() => {
         this.timers.reconnect = null;
@@ -605,14 +570,14 @@ class BotInstance {
       return;
     }
 
-    // TẦNG 1 (KẾT NỐI LẠI NHANH): Chờ 6s - 12s
+    // TẦNG 1: Thử lại nhanh (8s - 15s)
     this.reconnectStage = 1;
     this.stage1Attempts++;
-    const waitMs = 6000 + (this.stage1Attempts * 2000) + Math.floor(Math.random() * 1500);
+    const waitMs = 8000 + (this.stage1Attempts * 2500);
     this.statusType = 'off';
     this.statusText = `TẦNG 1: THỬ LẠI (${Math.round(waitMs / 1000)}s)`;
     this.nextActionTimestamp = Date.now() + waitMs;
-    this.addErrorLog('Reconnect Tầng 1', `Ngắt socket sạch, thử vào lại sau ${Math.round(waitMs / 1000)}s (Lần ${this.stage1Attempts}/3)...`);
+    this.addErrorLog('Reconnect Tầng 1', `Thử kết nối lại sau ${Math.round(waitMs / 1000)}s (Lần ${this.stage1Attempts}/3)...`);
 
     this.timers.reconnect = setTimeout(() => {
       this.timers.reconnect = null;
@@ -650,7 +615,6 @@ class BotInstance {
   }
 }
 
-// Khởi tạo Bot đầu tiên từ biến môi trường Render
 function initDefaultBot() {
   const hostRaw = process.env.BOT_HOST || 'mc.example.com';
   let h = hostRaw;
@@ -662,7 +626,7 @@ function initDefaultBot() {
   }
 
   const firstBot = new BotInstance(botIdCounter++, {
-    username: process.env.BOT_USERNAME || 'Kiru Đẹp Trai',
+    username: process.env.BOT_USERNAME || '_Zang_',
     password: process.env.BOT_PASSWORD || 'YourPasswordHere',
     host: h,
     port: p,
@@ -675,7 +639,7 @@ function initDefaultBot() {
 initDefaultBot();
 
 // ============================================================================
-// REST API CHO GIAO DIỆN DESKTOP ĐA CỬA SỔ
+// REST API
 // ============================================================================
 app.get('/api/ping', (req, res) => res.send('PONG_OK'));
 
@@ -739,7 +703,7 @@ app.post('/api/bots/:id/config', (req, res) => {
     }
   }
 
-  instance.addErrorLog('CẤU HÌNH', `Đã lưu cấu hình mới [${instance.username}] (Proxy: ${instance.proxy || 'Trực tiếp'}).`);
+  instance.addErrorLog('CẤU HÌNH', `Đã lưu cấu hình [${instance.username}] (Proxy: ${instance.proxy || 'Trực tiếp'}).`);
   instance.isManualStopped = false;
   instance.reconnectStage = 1;
   instance.stage1Attempts = 0;
@@ -815,10 +779,10 @@ app.post('/api/bots/:id/power', (req, res) => {
     instance.stage1Attempts = 0;
     instance.stage2Attempts = 0;
     instance.disconnectStartTime = null;
-    instance.addErrorLog('THỦ CÔNG', 'Đã BẬT lại Bot từ bảng điều khiển.');
+    instance.addErrorLog('THỦ CÔNG', 'Đã BẬT lại Bot.');
     instance.connect();
   } else {
-    instance.addErrorLog('THỦ CÔNG', 'Đã TẮT Bot từ bảng điều khiển.');
+    instance.addErrorLog('THỦ CÔNG', 'Đã TẮT Bot.');
     instance.fullStop('ĐÃ TẮT THỦ CÔNG');
   }
   res.json({ ok: true });
@@ -839,7 +803,7 @@ app.post('/api/hard-restart', (req, res) => {
 });
 
 // ============================================================================
-// GIAO DIỆN DESKTOP ĐA CỬA SỔ / ĐA TAB ĐỘC LẬP
+// GIAO DIỆN _Zang_ ĐA CỬA SỔ ĐỘC LẬP
 // ============================================================================
 app.get('/', (req, res) => {
   res.send(`
@@ -848,18 +812,13 @@ app.get('/', (req, res) => {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Kiru Multi-Bot Desktop OS</title>
+  <title>_Zang_</title>
   <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg-dark: #030712;
       --win-bg: rgba(13, 19, 36, 0.94);
       --win-header: rgba(30, 41, 59, 0.95);
       --cyan: #38bdf8;
-      --pink: #f43f5e;
-      --purple: #c084fc;
-      --green: #4ade80;
-      --yellow: #fbbf24;
       --border: rgba(56, 189, 248, 0.35);
     }
     * { box-sizing: border-box; user-select: none; }
@@ -874,8 +833,6 @@ app.get('/', (req, res) => {
       display: flex;
       flex-direction: column;
     }
-
-    /* TOP BAR */
     .top-bar {
       height: 46px;
       background: rgba(15, 23, 42, 0.92);
@@ -890,22 +847,18 @@ app.get('/', (req, res) => {
     .brand {
       font-family: 'Orbitron', sans-serif;
       font-weight: 800;
-      font-size: 1.1rem;
+      font-size: 1.15rem;
       background: linear-gradient(90deg, #38bdf8, #f43f5e, #c084fc);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
-    .sys-stats { display: flex; gap: 12px; align-items: center; font-size: 0.8rem; color: #94a3b8; }
+    .sys-stats { display: flex; gap: 10px; align-items: center; font-size: 0.8rem; color: #94a3b8; }
     .sys-pill { background: rgba(0,0,0,0.45); padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.1); }
     .btn-add-bot {
       background: linear-gradient(135deg, #0284c7, #2563eb);
       color: #fff; border: 1px solid #38bdf8; padding: 6px 14px;
       border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.82rem;
-      box-shadow: 0 0 12px rgba(56, 189, 248, 0.4);
     }
-    .btn-add-bot:hover { filter: brightness(1.15); }
-
-    /* DESKTOP AREA */
     #desktop {
       flex: 1;
       position: relative;
@@ -913,43 +866,26 @@ app.get('/', (req, res) => {
       background-image: radial-gradient(rgba(56, 189, 248, 0.08) 1px, transparent 1px);
       background-size: 28px 28px;
     }
-
-    /* DRAGGABLE WINDOW */
     .bot-window {
       position: absolute;
       width: 680px;
       max-width: 96vw;
-      height: 560px;
+      height: 570px;
       max-height: calc(100vh - 105px);
       background: var(--win-bg);
       border: 1px solid var(--border);
       border-radius: 12px;
-      box-shadow: 0 18px 45px rgba(0, 0, 0, 0.75), 0 0 20px rgba(56, 189, 248, 0.15);
+      box-shadow: 0 18px 45px rgba(0, 0, 0, 0.75);
       display: flex;
       flex-direction: column;
       overflow: hidden;
-      transition: box-shadow 0.15s;
     }
-    .bot-window.active-win {
-      border-color: #38bdf8;
-      box-shadow: 0 22px 55px rgba(0, 0, 0, 0.85), 0 0 25px rgba(56, 189, 248, 0.35);
-    }
-    .bot-window.maximized {
-      top: 4px !important; left: 4px !important;
-      width: calc(100vw - 8px) !important;
-      height: calc(100vh - 96px) !important;
-    }
+    .bot-window.active-win { border-color: #38bdf8; box-shadow: 0 22px 55px rgba(0,0,0,0.85), 0 0 22px rgba(56,189,248,0.3); }
+    .bot-window.maximized { top: 4px !important; left: 4px !important; width: calc(100vw - 8px) !important; height: calc(100vh - 96px) !important; }
     .bot-window.minimized { display: none !important; }
-
     .win-titlebar {
-      height: 38px;
-      background: var(--win-header);
-      border-bottom: 1px solid rgba(255,255,255,0.1);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0 12px;
-      cursor: grab;
+      height: 38px; background: var(--win-header); border-bottom: 1px solid rgba(255,255,255,0.1);
+      display: flex; align-items: center; justify-content: space-between; padding: 0 12px; cursor: grab;
     }
     .win-titlebar:active { cursor: grabbing; }
     .win-title { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 0.85rem; }
@@ -958,69 +894,32 @@ app.get('/', (req, res) => {
     .dot-off { background: #f43f5e; box-shadow: 0 0 8px #f43f5e; }
     .dot-pause { background: #fbbf24; }
     .dot-sleep { background: #c084fc; box-shadow: 0 0 8px #c084fc; }
-
     .win-controls { display: flex; gap: 6px; }
     .win-btn {
       width: 26px; height: 24px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.15);
       background: rgba(15, 23, 42, 0.8); color: #e2e8f0; cursor: pointer;
       display: flex; align-items: center; justify-content: center; font-size: 0.75rem; font-weight: bold;
     }
-    .win-btn:hover { background: rgba(56, 189, 248, 0.3); }
     .win-btn.close:hover { background: #dc2626; color: #fff; }
-
-    /* WINDOW TABS */
-    .win-tabs {
-      display: flex;
-      background: rgba(2, 6, 23, 0.7);
-      border-bottom: 1px solid rgba(255,255,255,0.08);
-      padding: 0 8px;
-    }
-    .tab-btn {
-      padding: 8px 14px; font-size: 0.78rem; font-weight: 700; color: #94a3b8;
-      background: transparent; border: none; border-bottom: 2px solid transparent;
-      cursor: pointer;
-    }
+    .win-tabs { display: flex; background: rgba(2, 6, 23, 0.7); border-bottom: 1px solid rgba(255,255,255,0.08); padding: 0 8px; }
+    .tab-btn { padding: 8px 14px; font-size: 0.78rem; font-weight: 700; color: #94a3b8; background: transparent; border: none; border-bottom: 2px solid transparent; cursor: pointer; }
     .tab-btn.active { color: #38bdf8; border-bottom-color: #38bdf8; background: rgba(56, 189, 248, 0.08); }
-
-    .win-body {
-      flex: 1;
-      overflow-y: auto;
-      padding: 12px;
-      font-size: 0.82rem;
-    }
+    .win-body { flex: 1; overflow-y: auto; padding: 12px; font-size: 0.82rem; }
     .tab-pane { display: none; }
     .tab-pane.active { display: block; }
-
-    /* CONTROLS & CARDS INSIDE WINDOW */
-    .telemetry-grid {
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px;
-    }
-    .tele-box {
-      background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.08);
-      padding: 6px 10px; border-radius: 8px;
-    }
+    .telemetry-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+    .tele-box { background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.08); padding: 6px 10px; border-radius: 8px; }
     .tele-lbl { font-size: 0.65rem; color: #94a3b8; text-transform: uppercase; font-weight: 700; }
     .tele-val { font-size: 0.8rem; font-weight: 700; color: #f8fafc; margin-top: 2px; word-break: break-all; }
-
-    .section-box {
-      background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(255,255,255,0.08);
-      border-radius: 10px; padding: 10px; margin-bottom: 10px;
-    }
+    .section-box { background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 10px; margin-bottom: 10px; }
     .section-title { font-size: 0.76rem; font-weight: 800; color: var(--cyan); margin-bottom: 8px; text-transform: uppercase; }
-
     .btn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 6px; }
-    .act-btn {
-      padding: 8px 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.15);
-      font-weight: 700; font-size: 0.76rem; cursor: pointer; color: #fff; text-align: center;
-      transition: transform 0.1s;
-    }
-    .act-btn:active { transform: scale(0.97); }
+    .act-btn { padding: 8px 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.15); font-weight: 700; font-size: 0.76rem; cursor: pointer; color: #fff; text-align: center; }
     .btn-on { background: linear-gradient(135deg, #16a34a, #15803d); border-color: #4ade80; }
     .btn-off { background: linear-gradient(135deg, #334155, #1e293b); color: #cbd5e1; }
     .btn-danger { background: linear-gradient(135deg, #dc2626, #991b1b); }
     .btn-primary { background: linear-gradient(135deg, #0284c7, #0369a1); }
     .btn-purple { background: linear-gradient(135deg, #9333ea, #6b21a8); }
-
     .input-row { display: flex; gap: 6px; margin-bottom: 8px; }
     .form-2col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
     input[type="text"], input[type="password"], input[type="number"] {
@@ -1028,60 +927,23 @@ app.get('/', (req, res) => {
       border: 1px solid rgba(255,255,255,0.18); background: rgba(0,0,0,0.65);
       color: #fff; font-size: 0.8rem; outline: none;
     }
-    input:focus { border-color: var(--cyan); }
     label { display: block; font-size: 0.72rem; color: #94a3b8; margin-bottom: 3px; font-weight: 600; }
-
     .hotbar-row { display: grid; grid-template-columns: repeat(9, 1fr); gap: 4px; margin: 6px 0 8px; }
-    .hb-cell {
-      background: rgba(0,0,0,0.55); border: 1px solid rgba(255,255,255,0.12);
-      border-radius: 6px; padding: 5px 2px; text-align: center; font-size: 0.7rem;
-    }
-
-    .log-box {
-      background: rgba(0,0,0,0.75); border: 1px solid rgba(56, 189, 248, 0.25);
-      border-radius: 8px; padding: 8px; height: 210px; overflow-y: auto;
-      font-family: monospace; font-size: 0.76rem; color: #38bdf8;
-    }
-    .log-box.err { color: #f87171; border-color: rgba(244, 63, 94, 0.3); height: 150px; }
-
-    /* TASKBAR BOTTOM */
-    .taskbar {
-      height: 44px;
-      background: rgba(10, 15, 28, 0.96);
-      border-top: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      padding: 0 10px;
-      gap: 8px;
-      overflow-x: auto;
-      z-index: 9999;
-    }
-    .task-item {
-      display: flex; align-items: center; gap: 6px;
-      padding: 5px 12px; border-radius: 7px;
-      background: rgba(30, 41, 59, 0.75); border: 1px solid rgba(255,255,255,0.12);
-      color: #e2e8f0; font-size: 0.78rem; font-weight: 700; cursor: pointer;
-      white-space: nowrap;
-    }
+    .hb-cell { background: rgba(0,0,0,0.55); border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; padding: 5px 2px; text-align: center; font-size: 0.7rem; }
+    .log-box { background: rgba(0,0,0,0.75); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 8px; padding: 8px; height: 150px; overflow-y: auto; font-family: monospace; font-size: 0.76rem; color: #38bdf8; }
+    .log-box.err { color: #f87171; border-color: rgba(244, 63, 94, 0.3); height: 115px; }
+    .log-box.mention { color: #facc15; border-color: rgba(250, 204, 21, 0.35); height: 110px; }
+    .taskbar { height: 44px; background: rgba(10, 15, 28, 0.96); border-top: 1px solid var(--border); display: flex; align-items: center; padding: 0 10px; gap: 8px; overflow-x: auto; z-index: 9999; }
+    .task-item { display: flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 7px; background: rgba(30, 41, 59, 0.75); border: 1px solid rgba(255,255,255,0.12); color: #e2e8f0; font-size: 0.78rem; font-weight: 700; cursor: pointer; white-space: nowrap; }
     .task-item.active { background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; color: #fff; }
-
-    /* MODAL CREATE BOT */
-    .modal-backdrop {
-      position: fixed; inset: 0; background: rgba(0,0,0,0.75);
-      display: none; align-items: center; justify-content: center; z-index: 10000;
-    }
-    .modal-card {
-      width: 420px; max-width: 92vw; background: #0f172a;
-      border: 1px solid #38bdf8; border-radius: 12px; padding: 18px;
-      box-shadow: 0 0 30px rgba(56, 189, 248, 0.35);
-    }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.75); display: none; align-items: center; justify-content: center; z-index: 10000; }
+    .modal-card { width: 420px; max-width: 92vw; background: #0f172a; border: 1px solid #38bdf8; border-radius: 12px; padding: 18px; }
   </style>
 </head>
 <body>
 
-  <!-- TOP SYSTEM BAR -->
   <div class="top-bar">
-    <div class="brand">KIRU MULTI-BOT OS</div>
+    <div class="brand">_Zang_</div>
     <div class="sys-stats">
       <div class="sys-pill">Uptime: <b id="sys-uptime" style="color:#38bdf8;">0p</b></div>
       <div class="sys-pill">RAM: <b id="sys-ram" style="color:#4ade80;">0 MB</b></div>
@@ -1090,18 +952,14 @@ app.get('/', (req, res) => {
     </div>
   </div>
 
-  <!-- DESKTOP WORKSPACE -->
   <div id="desktop"></div>
-
-  <!-- BOTTOM TASKBAR -->
   <div class="taskbar" id="taskbar"></div>
 
-  <!-- MODAL TẠO BOT MỚI -->
   <div class="modal-backdrop" id="create-modal">
     <div class="modal-card">
       <h3 style="margin:0 0 12px; color:#38bdf8; font-size:1rem;">+ Thêm Tài Khoản Bot Mới</h3>
       <div class="form-2col">
-        <div><label>Tên Nhân Vật:</label><input type="text" id="new-user" placeholder="VD: Kiru_Clone1"></div>
+        <div><label>Tên Nhân Vật:</label><input type="text" id="new-user" placeholder="VD: _Zang_Clone"></div>
         <div><label>Mật Khẩu (/l):</label><input type="password" id="new-pass" placeholder="Mật khẩu server"></div>
       </div>
       <div style="margin-bottom:8px;">
@@ -1110,7 +968,7 @@ app.get('/', (req, res) => {
       </div>
       <div style="margin-bottom:14px;">
         <label>SOCKS5 Proxy riêng (Chống trùng IP):</label>
-        <input type="text" id="new-proxy" placeholder="ip:port hoặc user:pass@ip:port (Bỏ trống = IP Render)">
+        <input type="text" id="new-proxy" placeholder="ip:port hoặc user:pass@ip:port">
       </div>
       <div style="display:flex; gap:8px; justify-content:flex-end;">
         <button class="act-btn btn-off" onclick="closeCreateModal()">Hủy</button>
@@ -1122,7 +980,8 @@ app.get('/', (req, res) => {
   <script>
     let zIndexCounter = 100;
     let activeWinId = null;
-    const windowStates = {}; // Lưu vị trí x, y, tab đang mở, trạng thái thu nhỏ/phóng to
+    const windowStates = {};
+    let latestBotsData = [];
 
     function openCreateModal() { document.getElementById('create-modal').style.display = 'flex'; }
     function closeCreateModal() { document.getElementById('create-modal').style.display = 'none'; }
@@ -1141,9 +1000,7 @@ app.get('/', (req, res) => {
         body: JSON.stringify({ username, password, host, proxy })
       });
       const data = await res.json();
-      if (data.ok && data.bot) {
-        activeWinId = data.bot.id;
-      }
+      if (data.ok && data.bot) activeWinId = data.bot.id;
       fetchState();
     }
 
@@ -1204,9 +1061,7 @@ app.get('/', (req, res) => {
     async function saveHotbar(id) {
       const duration = document.getElementById('hb-dur-' + id).value;
       const slots = [];
-      for (let i = 0; i < 9; i++) {
-        slots.push(document.getElementById('hb-' + id + '-' + i).checked);
-      }
+      for (let i = 0; i < 9; i++) slots.push(document.getElementById('hb-' + id + '-' + i).checked);
       await fetch('/api/bots/' + id + '/hotbar', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1236,11 +1091,10 @@ app.get('/', (req, res) => {
     }
 
     async function hardRestart() {
-      if (!confirm('Khởi động lại toàn bộ ứng dụng Render?')) return;
+      if (!confirm('Khởi động lại toàn bộ ứng dụng?')) return;
       await fetch('/api/hard-restart', { method: 'POST' });
     }
 
-    // QUẢN LÝ CỬA SỔ DESKTOP (FOCUS, KÉO THẢ, THU NHỎ, PHÓNG TO, CHUYỂN TAB)
     function focusWindow(id) {
       activeWinId = id;
       zIndexCounter++;
@@ -1312,8 +1166,6 @@ app.get('/', (req, res) => {
       window.addEventListener('mouseup', () => { isDragging = false; });
     }
 
-    let latestBotsData = [];
-
     function renderTaskbarOnly() {
       const tb = document.getElementById('taskbar');
       tb.innerHTML = latestBotsData.map(b => {
@@ -1329,13 +1181,7 @@ app.get('/', (req, res) => {
 
     function buildWindowDOM(b) {
       const offset = ((b.id - 1) % 6) * 32;
-      windowStates[b.id] = {
-        left: 24 + offset,
-        top: 18 + offset,
-        tab: 'control',
-        minimized: false,
-        maximized: false
-      };
+      windowStates[b.id] = { left: 24 + offset, top: 18 + offset, tab: 'control', minimized: false, maximized: false };
       if (!activeWinId) activeWinId = b.id;
 
       const win = document.createElement('div');
@@ -1361,11 +1207,10 @@ app.get('/', (req, res) => {
         <div class="win-tabs">
           <button class="tab-btn active" data-tab="control" onclick="switchTab(\${b.id}, 'control')">Điều Khiển & Skill</button>
           <button class="tab-btn" data-tab="hotbar" onclick="switchTab(\${b.id}, 'hotbar')">Ô Công Cụ & Click</button>
-          <button class="tab-btn" data-tab="logs" onclick="switchTab(\${b.id}, 'logs')">Chat & Nhật Ký Lỗi</button>
+          <button class="tab-btn" data-tab="logs" onclick="switchTab(\${b.id}, 'logs')">Chat, Nhắc Tên & Lỗi</button>
           <button class="tab-btn" data-tab="config" onclick="switchTab(\${b.id}, 'config')">Cấu Hình & Proxy IP</button>
         </div>
         <div class="win-body">
-          <!-- TAB 1: ĐIỀU KHIỂN & SKILL -->
           <div class="tab-pane active" data-pane="control">
             <div class="telemetry-grid">
               <div class="tele-box"><div class="tele-lbl">Server</div><div class="tele-val" id="tele-srv-\${b.id}"></div></div>
@@ -1374,8 +1219,8 @@ app.get('/', (req, res) => {
             </div>
 
             <div class="input-row">
-              <input type="text" id="cmd-input-\${b.id}" placeholder="Gửi lệnh hoặc chat vào server..." onkeydown="if(event.key==='Enter') sendChat(\${b.id})">
-              <button class="act-btn btn-primary" onclick="sendChat(\${b.id})">Gửi</button>
+              <input type="text" id="cmd-input-\${b.id}" placeholder="Gửi chat hoặc lệnh ưu tiên vào server..." onkeydown="if(event.key==='Enter') sendChat(\${b.id})">
+              <button class="act-btn btn-primary" onclick="sendChat(\${b.id})">Gửi Ngay</button>
             </div>
 
             <div class="section-box">
@@ -1408,7 +1253,6 @@ app.get('/', (req, res) => {
             </div>
           </div>
 
-          <!-- TAB 2: Ô CÔNG CỤ & CLICK -->
           <div class="tab-pane" data-pane="hotbar">
             <div class="section-box">
               <div class="section-title">Đánh Liên Tục (Click Mouse)</div>
@@ -1440,10 +1284,16 @@ app.get('/', (req, res) => {
             </div>
           </div>
 
-          <!-- TAB 3: CHAT & LOGS -->
           <div class="tab-pane" data-pane="logs">
             <div class="section-title">Chat Server (Realtime)</div>
             <div class="log-box" id="chat-log-\${b.id}"></div>
+
+            <div style="display:flex; justify-content:space-between; align-items:center; margin:10px 0 6px;">
+              <div class="section-title" style="margin:0; color:#facc15;">Nhật Ký Nhắc Tên</div>
+              <button class="act-btn btn-off" style="padding:3px 8px; font-size:0.7rem;" onclick="clearLogs(\${b.id}, 'mention')">Xóa Mention</button>
+            </div>
+            <div class="log-box mention" id="mention-log-\${b.id}"></div>
+
             <div style="display:flex; justify-content:space-between; align-items:center; margin:10px 0 6px;">
               <div class="section-title" style="margin:0; color:#f87171;">Nhật Ký Lỗi & Reconnect 3 Tầng</div>
               <button class="act-btn btn-off" style="padding:3px 8px; font-size:0.7rem;" onclick="clearLogs(\${b.id}, 'error')">Xóa Lỗi</button>
@@ -1451,7 +1301,6 @@ app.get('/', (req, res) => {
             <div class="log-box err" id="err-log-\${b.id}"></div>
           </div>
 
-          <!-- TAB 4: CẤU HÌNH & PROXY IP -->
           <div class="tab-pane" data-pane="config">
             <div class="section-box">
               <div class="section-title">Tài Khoản, Server & SOCKS5 Proxy Riêng</div>
@@ -1512,6 +1361,10 @@ app.get('/', (req, res) => {
         ? b.chatLogs.map(l => \`<div>\${l}</div>\`).join('')
         : '<i>Chưa có tin nhắn...</i>';
 
+      document.getElementById('mention-log-' + b.id).innerHTML = b.mentionLogs.length
+        ? b.mentionLogs.map(m => \`<div>[\${m.time}] \${m.text}</div>\`).join('')
+        : '<i>Chưa có tin nhắn nhắc tên nào...</i>';
+
       document.getElementById('err-log-' + b.id).innerHTML = b.errorLogs.length
         ? b.errorLogs.map(e => \`<div>[\${e.time}] <b>[\${e.type}]</b>: \${e.details}</div>\`).join('')
         : '<span style="color:#4ade80;">Hoạt động ổn định, không có lỗi!</span>';
@@ -1538,7 +1391,7 @@ app.get('/', (req, res) => {
   `);
 });
 
-app.listen(port, () => console.log(`[HTTP SERVER] Kiru Multi-Bot OS running on port ${port}`));
+app.listen(port, () => console.log(`[HTTP SERVER] _Zang_ running on port ${port}`));
 
 process.on('uncaughtException', (err) => {
   console.error('[Uncaught Exception]', err.message);
