@@ -11,914 +11,1539 @@ app.use(express.json());
 // ÉP MÚI GIỜ VIỆT NAM TOÀN HỆ THỐNG
 process.env.TZ = 'Asia/Ho_Chi_Minh';
 
-let BOT_USERNAME = process.env.BOT_USERNAME || 'Kiru Đẹp Trai';
-let BOT_PASSWORD = process.env.BOT_PASSWORD || 'YourPasswordHere';
-let BOT_HOST = process.env.BOT_HOST || 'mc.example.com';
-let BOT_PORT = parseInt(process.env.BOT_PORT) || 25565;
-let BOT_PROXY = process.env.BOT_PROXY || ''; // Định dạng: host:port hoặc user:pass@host:port (SOCKS5)
-
-// --- BẬT/TẮT CÁC TÍNH NĂNG TOGGLE ---
-const toggles = {
-  afkmode: false,
-  thien: false,
-  quylay: false,
-  dinhthan: false,
-  quanghao: false,
-  ngoi: false,     // Nút ngồi (Sneak)
-  attackLeft: false,
-  attackRight: false,
-  skill1: false,
-  skill2: false,
-  skill3: false
-};
-
-// Cấu hình tốc độ click chuột (tối thiểu 0.1s = 100ms)
-let attackLeftIntervalMs = 500;
-let attackRightIntervalMs = 500;
-
-// CẤU HÌNH Ô CÔNG CỤ (HOTBAR 1 -> 9 tương ứng Index 0 -> 8)
-let hotbarEnabled = [false, false, false, false, false, false, false, false, false];
-let hotbarHoldDurationSec = 5;
-let currentHotbarCycleIndex = 0;
-
-let bot = null;
-let reconnectTimeout = null;
-let isReconnecting = false;
-let isManualStopped = false;
-let isFirstSpawn = true;
-
-let currentReconnectDelay = 10000;
-let consecutiveFailures = 0; 
-
-// TIMERS & INTERVALS
-let actionTimeout = null;
-let antiAfkTimeout = null;
-let ramGcInterval = null;
-let posCheckInterval = null;
-let watchdogInterval = null;
-let pingInterval = null;
-let loginTimer1 = null;
-let loginTimer2 = null;
-let respawnTimer = null;
-let commandResponseTimer = null;
-
-let quylayInterval = null;
-let ngoiInterval = null;
-let attackLeftInterval = null;
-let attackRightInterval = null;
-let skillLoopInterval = null;
-let hotbarLoopInterval = null;
-
-let isAwaitingResponse = false;
-let isAutoActionRunning = false;
-let lastActionTime = Date.now();
-let currentCoords = 'Đang xác định...';
-let currentPing = 0;
-
-const startTime = Date.now();
-const serverChatLogs = [];
-const errorLogs = [];    
-const pingLogs = [];     
-const botMentionLogs = [];
-
-let lastTimeAge = 0;
-let lastTimeAgeUpdate = Date.now();
+const systemStartTime = Date.now();
+const botsMap = new Map();
+let botIdCounter = 1;
 
 function getVNTime() {
   return new Date().toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
 }
 
-function addChatLog(msg) {
-  serverChatLogs.unshift(`[${getVNTime()}] ${msg}`);
-  if (serverChatLogs.length > 30) serverChatLogs.pop();
-}
+// ============================================================================
+// LỚP QUẢN LÝ TỪNG BOT ĐỘC LẬP (BOT INSTANCE)
+// ============================================================================
+class BotInstance {
+  constructor(id, config = {}) {
+    this.id = id;
+    this.username = config.username || `Bot_${id}`;
+    this.password = config.password || 'YourPasswordHere';
+    this.host = config.host || 'mc.example.com';
+    this.port = parseInt(config.port) || 25565;
+    this.proxy = config.proxy || ''; // ip:port hoặc user:pass@ip:port (SOCKS5)
 
-function addErrorLog(type, details) {
-  errorLogs.unshift({ time: getVNTime(), type: type, details: details });
-  if (errorLogs.length > 30) errorLogs.pop();
-}
+    // Trạng thái các công tắc điều khiển (Đã xóa afkmode, quylay, dinhthan, quanghao)
+    this.toggles = {
+      thien: false,
+      ngoi: false,          // Ngồi / Rón rén (Sneak chuẩn xác)
+      attackLeft: false,
+      attackRight: false,
+      skill1: false,        // /kinang_1 (lặp 10s)
+      skill2: false,        // /kinang_2 (lặp 10s)
+      skill3: false,        // /kinang_3 (lặp 10s)
+      fightSkill1: false,   // /fightingskill_1 (lặp 10s)
+      fightSkill2: false,   // /fightingskill_2 (lặp 10s)
+      fightSkill3: false    // /fightingskill_3 (lặp 10s)
+    };
 
-function addPingLog(pingVal) {
-  pingLogs.unshift({ time: getVNTime(), ping: pingVal });
-  if (pingLogs.length > 15) pingLogs.pop();
-}
+    // Cấu hình tốc độ & Hotbar
+    this.attackLeftIntervalMs = 500;
+    this.attackRightIntervalMs = 500;
+    this.hotbarEnabled = [false, false, false, false, false, false, false, false, false];
+    this.hotbarHoldDurationSec = 5;
+    this.currentHotbarCycleIndex = 0;
 
-function addBotMentionLog(msg) {
-  botMentionLogs.unshift({ time: getVNTime(), text: msg });
-  if (botMentionLogs.length > 20) botMentionLogs.pop();
-}
+    // Trạng thái kết nối & Reconnect 3 tầng
+    this.bot = null;
+    this.isManualStopped = false;
+    this.isFirstSpawn = true;
+    this.statusText = 'KHỞI TẠO';
+    this.statusType = 'off'; // 'on', 'off', 'pause', 'sleep'
 
-function triggerChatWindow(durationMs = 8000) {
-  isAwaitingResponse = true;
-  if (commandResponseTimer) clearTimeout(commandResponseTimer);
-  commandResponseTimer = setTimeout(() => { isAwaitingResponse = false; }, durationMs);
-}
+    // Biến theo dõi Reconnect 3 tầng
+    this.reconnectStage = 1;         // 1: Nhanh, 2: Vượt kẹt 45s, 3: Nghỉ 2 phút
+    this.stage1Attempts = 0;
+    this.stage2Attempts = 0;
+    this.disconnectStartTime = null;
+    this.nextActionTimestamp = 0;
 
-function getHeldItemName() {
-  if (!bot || !bot.heldItem) return 'Tay không';
-  const item = bot.heldItem;
-  return item.customName || item.displayName || item.name || 'Vật phẩm không tên';
-}
+    // Hàng đợi gửi lệnh chống nghẽn packet
+    this.commandQueue = [];
+    this.isProcessingQueue = false;
 
-function safeChat(msg) {
-  if (bot && bot.entity && bot._client && bot._client.state === 'play' && !isManualStopped) {
-    try {
-      bot.chat(msg);
-      addChatLog(`[TỰ ĐỘNG]: ${msg}`);
-    } catch (e) {
-      addErrorLog('Lỗi Chat', e.message);
-    }
+    this.timers = {
+      reconnect: null,
+      sleep2Min: null,
+      action: null,
+      antiAfk: null,
+      ramGc: null,
+      posCheck: null,
+      watchdog: null,
+      ping: null,
+      login1: null,
+      login2: null,
+      respawn: null,
+      queue: null
+    };
+
+    this.intervals = {
+      attackLeft: null,
+      attackRight: null,
+      skill1: null,
+      skill2: null,
+      skill3: null,
+      fightSkill1: null,
+      fightSkill2: null,
+      fightSkill3: null,
+      hotbar: null
+    };
+
+    this.currentCoords = 'Đang xác định...';
+    this.currentPing = 0;
+    this.lastTimeAge = 0;
+    this.lastTimeAgeUpdate = Date.now();
+    this.lastActionTime = Date.now();
+
+    this.chatLogs = [];
+    this.errorLogs = [];
+    this.mentionLogs = [];
   }
-}
 
-app.get('/api/ping', (req, res) => res.send('PONG_OK'));
+  addChatLog(msg) {
+    this.chatLogs.unshift(`[${getVNTime()}] ${msg}`);
+    if (this.chatLogs.length > 35) this.chatLogs.pop();
+  }
 
-// ENDPOINT CẬP NHẬT CẤU HÌNH (USERNAME, PASSWORD, HOST, PROXY)
-app.post('/api/update-config', (req, res) => {
-  try {
-    const { username, password, host, proxy } = req.body;
-    
-    if (username !== undefined && username.trim() !== '') BOT_USERNAME = username.trim();
-    if (password !== undefined && password.trim() !== '') BOT_PASSWORD = password.trim();
-    if (proxy !== undefined) BOT_PROXY = proxy.trim();
-    
-    if (host !== undefined && host.trim() !== '') {
-      let cleanHost = host.trim();
-      if (cleanHost.includes(':')) {
-        const parts = cleanHost.split(':');
-        BOT_HOST = parts[0];
-        BOT_PORT = parseInt(parts[1]) || 25565;
-      } else {
-        BOT_HOST = cleanHost;
-        BOT_PORT = 25565;
+  addErrorLog(type, details) {
+    this.errorLogs.unshift({ time: getVNTime(), type, details });
+    if (this.errorLogs.length > 30) this.errorLogs.pop();
+  }
+
+  addMentionLog(msg) {
+    this.mentionLogs.unshift({ time: getVNTime(), text: msg });
+    if (this.mentionLogs.length > 20) this.mentionLogs.pop();
+  }
+
+  getHeldItemName() {
+    if (!this.bot || !this.bot.heldItem) return 'Tay không';
+    const item = this.bot.heldItem;
+    return item.customName || item.displayName || item.name || 'Vật phẩm';
+  }
+
+  // Hàng đợi lệnh an toàn: Tránh gửi dồn dập làm server trễ hoặc kick
+  enqueueChat(msg, isSystemAuto = true) {
+    if (!msg || this.isManualStopped) return;
+    if (!this.bot || !this.bot._client || this.bot._client.state !== 'play') return;
+
+    this.commandQueue.push({ msg, isSystemAuto });
+    this.processCommandQueue();
+  }
+
+  processCommandQueue() {
+    if (this.isProcessingQueue || this.commandQueue.length === 0) return;
+    this.isProcessingQueue = true;
+
+    const item = this.commandQueue.shift();
+    if (this.bot && this.bot._client && this.bot._client.state === 'play' && !this.isManualStopped) {
+      try {
+        this.bot.chat(item.msg);
+        this.addChatLog(item.isSystemAuto ? `[AUTO]: ${item.msg}` : `[ADMIN]: ${item.msg}`);
+      } catch (e) {
+        this.addErrorLog('Lỗi Gửi Lệnh', e.message);
       }
     }
 
-    addErrorLog('CẤU HÌNH', `Đã lưu cấu hình Bot [${BOT_USERNAME}]. Đang tái kết nối...`);
-    consecutiveFailures = 0;
-    isManualStopped = false;
-    createBot();
-  } catch (err) {
-    addErrorLog('Lỗi Lưu Cấu Hình', err.message);
+    this.timers.queue = setTimeout(() => {
+      this.isProcessingQueue = false;
+      this.processCommandQueue();
+    }, 350);
   }
-  res.redirect('/');
-});
 
-app.post('/api/command', (req, res) => {
-  if (isManualStopped) return res.send('Bot đang ở trạng thái TẮT thủ công!');
-  const cmd = req.body.command;
-  if (!bot || !bot._client) return res.send('Bot đang ngoại tuyến!');
-  if (cmd) {
-    bot.chat(cmd);
-    addChatLog(`[WEB-ADMIN]: ${cmd}`);
-    triggerChatWindow(8000);
+  // Áp dụng trạng thái Ngồi (Sneak) chuẩn xác theo công tắc
+  syncSneakState() {
+    if (!this.bot || !this.bot.entity || !this.bot._client || this.bot._client.state !== 'play') return;
+    try {
+      this.bot.setControlState('sneak', Boolean(this.toggles.ngoi));
+    } catch (e) {}
   }
-  res.redirect('/');
-});
 
-app.get('/api/toggle/:feature', (req, res) => {
-  const feat = req.params.feature;
-  if (toggles.hasOwnProperty(feat)) {
-    toggles[feat] = !toggles[feat];
-    addChatLog(`[CÀI ĐẶT] ${feat.toUpperCase()} ➔ ${toggles[feat] ? 'BẬT' : 'TẮT'}`);
+  stopFeatureLoops() {
+    Object.keys(this.intervals).forEach(k => {
+      if (this.intervals[k]) {
+        clearInterval(this.intervals[k]);
+        this.intervals[k] = null;
+      }
+    });
+  }
 
-    if (bot && bot.entity && bot._client && bot._client.state === 'play' && !isManualStopped) {
-      if (feat === 'afkmode') safeChat(toggles[feat] ? '/afkmode vao' : '/afkmode ra');
-      if (feat === 'thien') safeChat('/thien');
-      if (feat === 'quylay') safeChat('/quylay');
-      if (feat === 'dinhthan') safeChat('/dinhthan');
-      if (feat === 'quanghao') safeChat('/quanghao');
-      if (feat === 'skill1') safeChat('/kinang_1');
-      if (feat === 'skill2') safeChat('/kinang_2');
-      if (feat === 'skill3') safeChat('/kinang_3');
+  restartLoops() {
+    this.stopFeatureLoops();
+    if (!this.bot || !this.bot.entity || !this.bot._client || this.bot._client.state !== 'play' || this.isManualStopped) {
+      return;
+    }
 
-      restartLoops();
+    // 1. Đồng bộ trạng thái Ngồi / Rón rén (Chỉ bật khi toggles.ngoi = true, tắt hẳn khi false)
+    this.syncSneakState();
+
+    // 2. Đánh trái liên tục
+    if (this.toggles.attackLeft) {
+      this.intervals.attackLeft = setInterval(() => {
+        if (this.bot && this.bot.entity && this.bot._client?.state === 'play' && !this.isManualStopped) {
+          try { this.bot.swingArm('right'); } catch (e) {}
+        }
+      }, this.attackLeftIntervalMs);
+    }
+
+    // 3. Đánh phải liên tục
+    if (this.toggles.attackRight) {
+      this.intervals.attackRight = setInterval(() => {
+        if (this.bot && this.bot.entity && this.bot._client?.state === 'play' && !this.isManualStopped) {
+          try { this.bot.activateItem(); } catch (e) {}
+        }
+      }, this.attackRightIntervalMs);
+    }
+
+    // 4. Bộ lệnh Kỹ Năng cũ (/kinang_1, 2, 3) lặp lại mỗi 10s
+    if (this.toggles.skill1) {
+      this.intervals.skill1 = setInterval(() => {
+        if (this.toggles.skill1) this.enqueueChat('/kinang_1', true);
+      }, 10000);
+    }
+    if (this.toggles.skill2) {
+      this.intervals.skill2 = setInterval(() => {
+        if (this.toggles.skill2) this.enqueueChat('/kinang_2', true);
+      }, 10000);
+    }
+    if (this.toggles.skill3) {
+      this.intervals.skill3 = setInterval(() => {
+        if (this.toggles.skill3) this.enqueueChat('/kinang_3', true);
+      }, 10000);
+    }
+
+    // 5. Bộ lệnh Fighting Skill mới (/fightingskill_1, 2, 3) lặp lại mỗi 10s
+    if (this.toggles.fightSkill1) {
+      this.intervals.fightSkill1 = setInterval(() => {
+        if (this.toggles.fightSkill1) this.enqueueChat('/fightingskill_1', true);
+      }, 10000);
+    }
+    if (this.toggles.fightSkill2) {
+      this.intervals.fightSkill2 = setInterval(() => {
+        if (this.toggles.fightSkill2) this.enqueueChat('/fightingskill_2', true);
+      }, 10000);
+    }
+    if (this.toggles.fightSkill3) {
+      this.intervals.fightSkill3 = setInterval(() => {
+        if (this.toggles.fightSkill3) this.enqueueChat('/fightingskill_3', true);
+      }, 10000);
+    }
+
+    // 6. Luân chuyển ô Hotbar
+    const activeSlots = this.hotbarEnabled.map((enabled, idx) => enabled ? idx : -1).filter(idx => idx !== -1);
+    if (activeSlots.length === 1) {
+      try { this.bot.setQuickBarSlot(activeSlots[0]); } catch (e) {}
+    } else if (activeSlots.length > 1) {
+      this.intervals.hotbar = setInterval(() => {
+        if (this.bot && this.bot.entity && this.bot._client?.state === 'play' && !this.isManualStopped) {
+          this.currentHotbarCycleIndex = (this.currentHotbarCycleIndex + 1) % activeSlots.length;
+          try { this.bot.setQuickBarSlot(activeSlots[this.currentHotbarCycleIndex]); } catch (e) {}
+        }
+      }, this.hotbarHoldDurationSec * 1000);
     }
   }
-  res.redirect('/');
-});
 
-app.post('/api/update-hotbar', (req, res) => {
-  const duration = parseInt(req.body.duration);
-  if (!isNaN(duration) && duration >= 1) hotbarHoldDurationSec = duration;
+  cleanupSocketOnly() {
+    this.stopFeatureLoops();
+    this.commandQueue = [];
+    this.isProcessingQueue = false;
+    this.currentCoords = 'Đang xác định...';
+    this.currentPing = 0;
 
-  for (let i = 0; i < 9; i++) {
-    hotbarEnabled[i] = req.body[`slot_${i}`] === 'on';
+    const timerKeysToClear = ['action', 'antiAfk', 'ramGc', 'posCheck', 'watchdog', 'ping', 'login1', 'login2', 'respawn', 'queue'];
+    timerKeysToClear.forEach(k => {
+      if (this.timers[k]) {
+        clearTimeout(this.timers[k]);
+        clearInterval(this.timers[k]);
+        this.timers[k] = null;
+      }
+    });
+
+    if (this.bot) {
+      try {
+        this.bot.removeAllListeners();
+        if (this.bot._client) {
+          this.bot._client.removeAllListeners();
+          this.bot._client.end();
+        }
+        this.bot.end();
+      } catch (e) {}
+      this.bot = null;
+    }
+
+    if (global.gc) {
+      try { global.gc(); } catch (e) {}
+    }
   }
 
-  addChatLog(`[HOTBAR] Cập nhật danh sách ô cầm vật phẩm (${hotbarHoldDurationSec}s)`);
-  restartLoops();
-  res.redirect('/');
-});
-
-app.post('/api/update-click-speed', (req, res) => {
-  const leftSpeed = parseFloat(req.body.leftSpeed);
-  const rightSpeed = parseFloat(req.body.rightSpeed);
-
-  if (!isNaN(leftSpeed) && leftSpeed >= 0.1) attackLeftIntervalMs = Math.round(leftSpeed * 1000);
-  if (!isNaN(rightSpeed) && rightSpeed >= 0.1) attackRightIntervalMs = Math.round(rightSpeed * 1000);
-
-  restartLoops();
-  res.redirect('/');
-});
-
-app.get('/api/inventory', (req, res) => {
-  if (bot && bot._client && !isManualStopped) {
-    bot.chat('[inv]');
-    addChatLog('[WEB-ADMIN]: [inv]');
-    triggerChatWindow(4000);
-  }
-  res.redirect('/');
-});
-
-app.get('/api/tusat', (req, res) => {
-  if (bot && bot._client && !isManualStopped) {
-    safeChat('/tusat');
-    triggerChatWindow(4000);
-  }
-  res.redirect('/');
-});
-
-app.get('/api/toggle-bot', (req, res) => {
-  isManualStopped = !isManualStopped;
-  if (isManualStopped) {
-    addErrorLog('THỦ CÔNG', 'Đã TẮT Bot từ Dashboard. Ngắt kết nối.');
-    cleanupBot();
-  } else {
-    addErrorLog('THỦ CÔNG', 'Đã BẬT lại Bot từ Dashboard. Đang kết nối lại...');
-    consecutiveFailures = 0;
-    createBot();
-  }
-  res.redirect('/');
-});
-
-app.get('/api/clear-error-log', (req, res) => { errorLogs.length = 0; res.redirect('/'); });
-app.get('/api/clear-mention-log', (req, res) => { botMentionLogs.length = 0; res.redirect('/'); });
-app.get('/api/hard-restart', (req, res) => { process.exit(1); });
-
-app.get('/', (req, res) => {
-  const uptimeMinutes = Math.floor((Date.now() - startTime) / 60000);
-  const memoryUsage = (process.memoryUsage().heapUsed / 1024 / 1024).toFixed(2);
-  const currentWeapon = getHeldItemName();
-
-  let statusBadge = '<span class="badge-off">OFFLINE</span>';
-  if (isManualStopped) {
-    statusBadge = '<span class="badge-pause">ĐÃ TẮT THỦ CÔNG</span>';
-  } else if (bot && bot._client && bot._client.state === 'play') {
-    statusBadge = '<span class="badge-on">ONLINE</span>';
-  } else {
-    statusBadge = `<span class="badge-off">RECONNECTING (${Math.round(currentReconnectDelay / 1000)}s)</span>`;
+  fullStop(reasonText = 'ĐÃ TẮT THỦ CÔNG') {
+    this.isManualStopped = true;
+    this.statusType = 'pause';
+    this.statusText = reasonText;
+    this.nextActionTimestamp = 0;
+    if (this.timers.reconnect) { clearTimeout(this.timers.reconnect); this.timers.reconnect = null; }
+    if (this.timers.sleep2Min) { clearTimeout(this.timers.sleep2Min); this.timers.sleep2Min = null; }
+    this.cleanupSocketOnly();
   }
 
-  const renderToggleBtn = (key, label) => {
-    const isON = toggles[key];
-    return `<a href="/api/toggle/${key}" style="text-decoration: none;"><button type="button" class="${isON ? 'btn-start' : 'btn-stop'}" style="width: 100%;">${label}: ${isON ? 'BẬT' : 'TẮT'}</button></a>`;
-  };
+  // Hành động nhẹ chống kick AFK (Đã loại bỏ hoàn toàn sneak để không gây lỗi nút Ngồi)
+  scheduleNextAction() {
+    if (this.timers.action) clearTimeout(this.timers.action);
+    if (this.isManualStopped || !this.bot || !this.bot.entity || !this.bot._client) return;
 
-  res.send(`
-    <!DOCTYPE html>
-    <html lang="vi">
-    <head>
-      <meta charset="utf-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-      <title>Kiru Đẹp Trai - Control Panel</title>
-      <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" rel="stylesheet">
-      <style>
-        :root {
-          --card-bg: rgba(10, 14, 26, 0.82);
-          --accent-cyan: #38bdf8;
-          --accent-pink: #f43f5e;
-          --accent-purple: #c084fc;
-          --accent-green: #4ade80;
-          --accent-yellow: #fbbf24;
-          --border: rgba(56, 189, 248, 0.35);
-          --glow: 0 0 15px rgba(56, 189, 248, 0.25);
-        }
-        * { box-sizing: border-box; }
-        body {
-          font-family: 'Plus Jakarta Sans', sans-serif;
-          margin: 0;
-          padding: 16px;
-          color: #f8fafc;
-          min-height: 100vh;
-          background: radial-gradient(circle at 50% 10%, #0f172a 0%, #020617 100%);
-          background-attachment: fixed;
-        }
-        .toggle-ui-btn {
-          position: fixed; bottom: 20px; right: 20px; z-index: 9999;
-          padding: 12px 20px; background: linear-gradient(135deg, #0ea5e9, #38bdf8);
-          color: #fff; font-weight: 800; border: 2px solid #38bdf8; border-radius: 30px;
-          box-shadow: 0 0 20px rgba(56, 189, 248, 0.6); cursor: pointer; font-size: 0.95rem;
-          display: flex; align-items: center; gap: 8px; transition: transform 0.2s;
-        }
-        .toggle-ui-btn:hover { transform: scale(1.05); }
-        .header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 12px; border-bottom: 2px solid var(--border); margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
-        h1 {
-          font-family: 'Orbitron', sans-serif; font-size: 1.8rem; margin: 0;
-          background: linear-gradient(90deg, #38bdf8, #f43f5e, #c084fc);
-          -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-          text-shadow: 0 0 15px rgba(244, 63, 94, 0.5);
-        }
-        .container { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
-        .card { background: var(--card-bg); backdrop-filter: blur(14px); padding: 16px; border-radius: 16px; border: 1px solid var(--border); box-shadow: var(--glow); margin-bottom: 16px; }
-        h3 { margin-top: 0; color: var(--accent-cyan); font-size: 1.05rem; display: flex; align-items: center; gap: 8px; }
-        .badge-on { background: rgba(74, 222, 128, 0.25); color: #4ade80; border: 1px solid #22c55e; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 0.85rem; }
-        .badge-off { background: rgba(244, 63, 94, 0.25); color: #f43f5e; border: 1px solid #f43f5e; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 0.85rem; }
-        .badge-pause { background: rgba(251, 191, 36, 0.25); color: #fbbf24; border: 1px solid #f59e0b; padding: 6px 14px; border-radius: 20px; font-weight: bold; font-size: 0.85rem; }
-        .status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin: 12px 0; }
-        .status-item { background: rgba(0, 0, 0, 0.5); border: 1px solid rgba(255, 255, 255, 0.12); padding: 8px 10px; border-radius: 10px; display: flex; flex-direction: column; gap: 2px; }
-        .status-item .label { font-size: 0.68rem; color: #94a3b8; text-transform: uppercase; font-weight: 700; }
-        .status-item .value { font-size: 0.85rem; font-weight: 700; color: #f8fafc; word-break: break-all; }
-        .chat-box { background: rgba(0, 0, 0, 0.7); padding: 10px; border-radius: 10px; font-family: monospace; height: 260px; overflow-y: auto; color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); font-size: 0.8rem; }
-        .error-box { background: rgba(20, 5, 5, 0.75); padding: 10px; border-radius: 10px; font-family: monospace; height: 180px; overflow-y: auto; color: #f87171; border: 1px solid rgba(244, 63, 94, 0.4); font-size: 0.8rem; }
-        .kiru-box { background: rgba(15, 23, 15, 0.75); padding: 10px; border-radius: 10px; font-family: monospace; height: 150px; overflow-y: auto; color: #facc15; border: 1px solid rgba(250, 204, 21, 0.4); font-size: 0.8rem; }
-        .input-group { display: flex; gap: 8px; margin-top: 8px; }
-        .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-        input[type="text"], input[type="password"], input[type="number"] {
-          width: 100%; padding: 8px 12px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.2);
-          background: rgba(0, 0, 0, 0.6); color: white; outline: none; font-size: 0.85rem;
-        }
-        input:focus { border-color: var(--accent-pink); box-shadow: 0 0 10px rgba(244, 63, 94, 0.5); }
-        button { padding: 9px 15px; background: linear-gradient(135deg, #e11d48, #be123c); color: white; border: 1px solid rgba(255,255,255,0.2); border-radius: 8px; cursor: pointer; font-weight: bold; transition: all 0.2s ease; white-space: nowrap; font-size: 0.85rem; }
-        button:hover { transform: translateY(-2px); box-shadow: 0 4px 15px rgba(225, 29, 72, 0.5); }
-        .btn-stop { background: linear-gradient(135deg, #dc2626, #991b1b) !important; }
-        .btn-start { background: linear-gradient(135deg, #16a34a, #15803d) !important; }
-        .btn-warning { background: linear-gradient(135deg, #d97706, #b45309) !important; }
-        .btn-purple { background: linear-gradient(135deg, #9333ea, #6b21a8) !important; }
-        .btn-save { background: linear-gradient(135deg, #0284c7, #0369a1) !important; width: 100%; margin-top: 8px; }
-        label { font-size: 0.78rem; color: #cbd5e1; display: block; margin-bottom: 4px; font-weight: 600; }
-        .btn-group-responsive { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-top: 10px; }
-        .hotbar-grid { display: grid; grid-template-columns: repeat(9, 1fr); gap: 6px; margin-top: 10px; }
-        .hotbar-item { background: rgba(0,0,0,0.6); border: 1px solid rgba(255,255,255,0.15); padding: 8px 4px; border-radius: 8px; text-align: center; }
-        .hotbar-item input[type="checkbox"] { width: 16px; height: 16px; cursor: pointer; }
-        @media (max-width: 1024px) { .container { grid-template-columns: 1fr; } .hotbar-grid { grid-template-columns: repeat(5, 1fr); } }
-      </style>
-      <script>
-        function toggleDashboardView() {
-          const container = document.getElementById('main-dashboard');
-          const toggleBtn = document.getElementById('toggle-ui-text');
-          if (container.style.display === 'none') {
-            container.style.display = 'grid';
-            toggleBtn.textContent = 'Thu Gọn Bảng Control';
-            localStorage.setItem('ui_collapsed', 'false');
-          } else {
-            container.style.display = 'none';
-            toggleBtn.textContent = 'Hiện Bảng Control';
-            localStorage.setItem('ui_collapsed', 'true');
+    this.lastActionTime = Date.now();
+    try {
+      if (!this.toggles.attackLeft && !this.toggles.attackRight) {
+        this.bot.swingArm('right');
+      }
+      this.syncSneakState();
+    } catch (e) {}
+
+    this.timers.action = setTimeout(() => this.scheduleNextAction(), Math.floor(8000 + Math.random() * 5000));
+  }
+
+  scheduleRandomRotation() {
+    if (this.timers.antiAfk) clearTimeout(this.timers.antiAfk);
+    if (this.isManualStopped) return;
+
+    this.timers.antiAfk = setTimeout(() => {
+      if (this.bot && this.bot.entity && this.bot.health > 0 && this.bot._client?.state === 'play') {
+        try {
+          this.bot.look(
+            this.bot.entity.yaw + (Math.random() - 0.5) * 0.25,
+            this.bot.entity.pitch + (Math.random() - 0.5) * 0.1,
+            true
+          );
+        } catch (e) {}
+      }
+      this.scheduleRandomRotation();
+    }, Math.floor(15000 + Math.random() * 15000));
+  }
+
+  executeActiveFeaturesOnSpawn() {
+    if (!this.bot || !this.bot.entity || !this.bot._client || this.isManualStopped) return;
+
+    if (this.toggles.thien) this.enqueueChat('/thien', true);
+    if (this.toggles.skill1) this.enqueueChat('/kinang_1', true);
+    if (this.toggles.skill2) this.enqueueChat('/kinang_2', true);
+    if (this.toggles.skill3) this.enqueueChat('/kinang_3', true);
+    if (this.toggles.fightSkill1) this.enqueueChat('/fightingskill_1', true);
+    if (this.toggles.fightSkill2) this.enqueueChat('/fightingskill_2', true);
+    if (this.toggles.fightSkill3) this.enqueueChat('/fightingskill_3', true);
+
+    this.restartLoops();
+  }
+
+  connect() {
+    if (this.isManualStopped) return;
+    if (this.timers.reconnect) { clearTimeout(this.timers.reconnect); this.timers.reconnect = null; }
+    if (this.timers.sleep2Min) { clearTimeout(this.timers.sleep2Min); this.timers.sleep2Min = null; }
+
+    this.cleanupSocketOnly();
+    this.isFirstSpawn = true;
+    this.lastTimeAge = 0;
+    this.lastTimeAgeUpdate = Date.now();
+    this.statusType = 'off';
+    this.statusText = `ĐANG KẾT NỐI (Tầng ${this.reconnectStage})...`;
+
+    const options = {
+      host: this.host,
+      port: this.port,
+      username: this.username,
+      hideErrors: true,
+      checkTimeoutInterval: 45 * 1000,
+      keepAlive: true,
+      physicsEnabled: true,
+      viewDistance: 'tiny'
+    };
+
+    // Gán SOCKS5 Proxy riêng cho từng Bot để tránh trùng IP
+    if (this.proxy && this.proxy.trim() !== '') {
+      options.connect = (client) => {
+        let proxyHost = this.proxy.trim();
+        let proxyPort = 1080;
+        let proxyUser = undefined;
+        let proxyPass = undefined;
+
+        try {
+          if (proxyHost.includes('@')) {
+            const [authPart, addrPart] = proxyHost.split('@');
+            const [u, p] = authPart.split(':');
+            proxyUser = u;
+            proxyPass = p;
+            const [h, pt] = addrPart.split(':');
+            proxyHost = h;
+            proxyPort = parseInt(pt) || 1080;
+          } else if (proxyHost.includes(':')) {
+            const [h, pt] = proxyHost.split(':');
+            proxyHost = h;
+            proxyPort = parseInt(pt) || 1080;
           }
-        }
-        window.addEventListener('DOMContentLoaded', () => {
-          if (localStorage.getItem('ui_collapsed') === 'true') {
-            document.getElementById('main-dashboard').style.display = 'none';
-            document.getElementById('toggle-ui-text').textContent = 'Hiện Bảng Control';
-          }
-          setInterval(() => {
-            const activeEl = document.activeElement;
-            if (!activeEl || (activeEl.tagName !== 'INPUT' && activeEl.tagName !== 'TEXTAREA')) {
-              location.reload();
+
+          SocksClient.createConnection({
+            proxy: { host: proxyHost, port: proxyPort, type: 5, userId: proxyUser, password: proxyPass },
+            command: 'connect',
+            destination: { host: this.host, port: this.port },
+            timeout: 15000
+          }, (err, info) => {
+            if (err) {
+              this.addErrorLog('Lỗi Proxy', err.message);
+              client.emit('error', err);
+              return;
             }
-          }, 12000);
+            client.setSocket(info.socket);
+            client.emit('connect');
+          });
+        } catch (parseErr) {
+          this.addErrorLog('Lỗi Cấu Hình Proxy', parseErr.message);
+          client.emit('error', parseErr);
+        }
+      };
+    }
+
+    try {
+      this.bot = mineflayer.createBot(options);
+      this.bot.setMaxListeners(0);
+
+      if (this.bot._client) {
+        this.bot._client.setMaxListeners(0);
+        this.bot._client.on('error', (err) => {
+          this.addErrorLog('Socket Error', err.message || err.code || 'Lỗi kết nối TCP');
         });
-      </script>
-    </head>
-    <body>
-      <button type="button" class="toggle-ui-btn" onclick="toggleDashboardView()">
-        ⚙️ <span id="toggle-ui-text">Thu Gọn Bảng Control</span>
-      </button>
-      <div class="header">
-        <h1>KIRU ĐẸP TRAI</h1>
-        <div>${statusBadge}</div>
-      </div>
-      <div class="container" id="main-dashboard">
-        <div>
-          <div class="card">
-            <h3>Trạng Thái Bot: <span style="color: var(--accent-pink);">${BOT_USERNAME}</span></h3>
-            <div class="status-grid">
-              <div class="status-item"><span class="label">Server</span><span class="value"><code>${BOT_HOST}:${BOT_PORT}</code></span></div>
-              <div class="status-item"><span class="label">Proxy IP</span><span class="value" style="color:var(--accent-yellow);"><code>${BOT_PROXY ? BOT_PROXY : 'Trực tiếp (Render IP)'}</code></span></div>
-              <div class="status-item"><span class="label">Ping</span><span class="value" style="color: var(--accent-cyan);">${currentPing} ms</span></div>
-              <div class="status-item"><span class="label">Tọa Độ</span><span class="value"><code>${currentCoords}</code></span></div>
-              <div class="status-item"><span class="label">Vật Phẩm Trên Tay</span><span class="value" style="color: var(--accent-yellow);"><code>${currentWeapon}</code></span></div>
-              <div class="status-item"><span class="label">Hoạt Động</span><span class="value">${uptimeMinutes} phút</span></div>
-              <div class="status-item"><span class="label">RAM</span><span class="value">${memoryUsage} MB</span></div>
-            </div>
-            <form class="input-group" action="/api/command" method="POST">
-              <input type="text" name="command" placeholder="Gửi lệnh hoặc chat vào server..." autocomplete="off" required>
-              <button type="submit">Gửi Chat</button>
-            </form>
-            <div class="btn-group-responsive">
-              ${isManualStopped 
-                ? `<a href="/api/toggle-bot" style="text-decoration: none;"><button type="button" class="btn-start" style="width: 100%;">BẬT BOT</button></a>`
-                : `<a href="/api/toggle-bot" style="text-decoration: none;"><button type="button" class="btn-stop" style="width: 100%;">TẮT BOT</button></a>`
+      }
+    } catch (err) {
+      this.addErrorLog('Khởi Tạo Lỗi', err.message);
+      this.handleReconnect('Lỗi khởi tạo client');
+      return;
+    }
+
+    this.bot.on('spawn', () => {
+      // KẾT NỐI THÀNH CÔNG -> RESET TOÀN BỘ BỘ ĐẾM RECONNECT 3 TẦNG
+      this.statusType = 'on';
+      this.statusText = 'ONLINE';
+      this.reconnectStage = 1;
+      this.stage1Attempts = 0;
+      this.stage2Attempts = 0;
+      this.disconnectStartTime = null;
+      this.nextActionTimestamp = 0;
+      this.addChatLog('Đã vào server ổn định!');
+
+      if (this.isFirstSpawn) {
+        this.isFirstSpawn = false;
+
+        this.timers.login1 = setTimeout(() => {
+          if (this.bot && this.bot._client && !this.isManualStopped) {
+            this.enqueueChat(`/l ${this.password}`, true);
+          }
+        }, 3000);
+
+        this.timers.login2 = setTimeout(() => {
+          if (this.bot && this.bot.entity && this.bot._client && !this.isManualStopped) {
+            this.executeActiveFeaturesOnSpawn();
+            this.scheduleNextAction();
+            this.scheduleRandomRotation();
+          }
+        }, 6500);
+
+        // Dọn dẹp Entity xung quanh mỗi 12s để giữ RAM thấp
+        this.timers.ramGc = setInterval(() => {
+          if (this.bot && this.bot.entities) {
+            const myPos = this.bot.entity ? this.bot.entity.position : null;
+            Object.keys(this.bot.entities).forEach(id => {
+              const ent = this.bot.entities[id];
+              if (!ent || !myPos || (ent.position && ent.position.distanceTo(myPos) > 8) || ent.id !== this.bot.entity?.id) {
+                delete this.bot.entities[id];
               }
-              <a href="/api/inventory" style="text-decoration: none;"><button type="button" class="btn-purple" style="width: 100%;">Túi Đồ [inv]</button></a>
-              <a href="/api/tusat" style="text-decoration: none;"><button type="button" class="btn-stop" style="width: 100%;">Tự Sát (/tusat)</button></a>
-              <a href="/api/clear-error-log" style="text-decoration: none;"><button type="button" class="btn-warning" style="width: 100%;">Xóa Lỗi</button></a>
-              <a href="/api/clear-mention-log" style="text-decoration: none;"><button type="button" class="btn-warning" style="width: 100%;">Mention (${botMentionLogs.length})</button></a>
-              <a href="/api/hard-restart" style="text-decoration: none;" onclick="return confirm('Reset App?');"><button type="button" class="btn-stop" style="width: 100%;">Reset App</button></a>
-            </div>
-          </div>
+            });
+          }
+          if (global.gc) { try { global.gc(); } catch (e) {} }
+        }, 12000);
 
-          <!-- CẤU HÌNH Ô CÔNG CỤ -->
-          <div class="card">
-            <h3>Cấu Hình Ô Công Cụ Bot (Ô 1 ➔ Ô 9)</h3>
-            <form action="/api/update-hotbar" method="POST">
-              <div><label>Thời gian cầm mỗi ô (giây):</label><input type="number" min="1" name="duration" value="${hotbarHoldDurationSec}" required></div>
-              <div style="margin-top: 8px;"><label>Chọn ô cần luân chuyển:</label></div>
-              <div class="hotbar-grid">
-                ${
-  [1,2,3,4,5,6,7,8,9].map(function(num, i) {
-    return '<div class="hotbar-item"><label style="margin-bottom:2px;">Ô ' + num + '</label><input type="checkbox" name="slot_' + i + '" ' + (hotbarEnabled[i] ? 'checked' : '') + '></div>';
-  }).join('')
+        this.timers.ping = setInterval(() => {
+          if (this.bot && this.bot.player) {
+            this.currentPing = this.bot.player.ping || 0;
+          }
+        }, 8000);
+
+        this.timers.posCheck = setInterval(() => {
+          if (this.bot && this.bot.entity && this.bot.entity.position) {
+            const pos = this.bot.entity.position;
+            this.currentCoords = `X:${pos.x.toFixed(0)} Y:${pos.y.toFixed(0)} Z:${pos.z.toFixed(0)}`;
+          }
+        }, 5000);
+
+        // Watchdog phát hiện kẹt packet thế giới > 35s
+        this.timers.watchdog = setInterval(() => {
+          if (!this.bot || this.isManualStopped) return;
+          if (Date.now() - this.lastActionTime > 20000) this.scheduleNextAction();
+
+          if (this.bot.time) {
+            if (this.bot.time.age === this.lastTimeAge) {
+              if (Date.now() - this.lastTimeAgeUpdate > 35000) {
+                this.addErrorLog('Watchdog', 'Phát hiện kẹt packet > 35s. Chủ động ngắt kết nối...');
+                this.handleReconnect('Kẹt packet');
+              }
+            } else {
+              this.lastTimeAge = this.bot.time.age;
+              this.lastTimeAgeUpdate = Date.now();
+            }
+          }
+        }, 10000);
+      }
+    });
+
+    this.bot.on('death', () => {
+      this.addChatLog('Bot tử vong! Đang hồi sinh...');
+      this.timers.respawn = setTimeout(() => {
+        if (this.bot && this.bot._client && !this.isManualStopped) {
+          try { this.bot.respawn(); } catch (e) {}
+        }
+        setTimeout(() => {
+          if (this.bot && this.bot.entity && !this.isManualStopped) {
+            this.executeActiveFeaturesOnSpawn();
+            this.scheduleNextAction();
+          }
+        }, 4000);
+      }, 3500);
+    });
+
+    this.bot.on('message', (message) => {
+      try {
+        const text = message.toString().trim();
+        if (!text) return;
+        const lowerText = text.toLowerCase();
+
+        if (lowerText.includes(this.username.toLowerCase())) {
+          this.addMentionLog(text);
+        }
+        if (text.includes('█') || lowerText.includes('hồi chiêu') || lowerText.includes('cooldown')) return;
+        this.addChatLog(text);
+      } catch (e) {}
+    });
+
+    this.bot.on('kicked', (reason) => {
+      const reasonStr = typeof reason === 'string' ? reason : JSON.stringify(reason);
+      this.addErrorLog('Bị Kick', reasonStr);
+      this.handleReconnect(reasonStr);
+    });
+
+    this.bot.on('end', (reason) => {
+      this.addErrorLog('Ngắt Kết Nối', `Lý do: ${reason || 'Socket đóng'}`);
+      this.handleReconnect(reason);
+    });
+
+    this.bot.on('error', (err) => {
+      this.addErrorLog('Client Error', err.message || String(err));
+    });
+  }
+
+  // ==========================================================================
+  // CƠ CHẾ RECONNECT 3 TẦNG CHỐNG KẸT PACKET 45S & NGỦ ĐÔNG 2 PHÚT
+  // ==========================================================================
+  handleReconnect(reason = '') {
+    if (this.isManualStopped) return;
+    if (this.timers.reconnect || this.timers.sleep2Min) return;
+
+    this.cleanupSocketOnly();
+
+    if (!this.disconnectStartTime) {
+      this.disconnectStartTime = Date.now();
+    }
+
+    const elapsedSinceDisconnect = Date.now() - this.disconnectStartTime;
+    const reasonLower = String(reason).toLowerCase();
+    const isSessionStuck = reasonLower.includes('đã có người') ||
+                           reasonLower.includes('already') ||
+                           reasonLower.includes('lưu dữ liệu') ||
+                           reasonLower.includes('packet') ||
+                           reasonLower.includes('time out');
+
+    // TẦNG 3 (PHƯƠNG ÁN CỦA BẠN): Cứ mỗi 2 phút không thể kết nối -> Tắt bot 2p, sau 2p bật lại (giữ nguyên setting)
+    if (elapsedSinceDisconnect >= 120000 || (this.reconnectStage === 2 && this.stage2Attempts >= 2)) {
+      this.reconnectStage = 3;
+      this.statusType = 'sleep';
+      this.statusText = 'TẦNG 3: TẮT BOT NGHỈ 2 PHÚT';
+      this.nextActionTimestamp = Date.now() + 120000;
+      this.addErrorLog('Reconnect Tầng 3', 'Không vào được sau 2p. Tắt hoàn toàn bot nghỉ 2 phút (giữ nguyên setting)...');
+
+      this.timers.sleep2Min = setTimeout(() => {
+        this.timers.sleep2Min = null;
+        if (this.isManualStopped) return;
+
+        // Hết 2 phút nghỉ -> Bật lại bot thử kết nối trong cửa sổ 2 phút tiếp theo
+        this.disconnectStartTime = Date.now();
+        this.stage1Attempts = 0;
+        this.stage2Attempts = 0;
+        this.reconnectStage = 1;
+        this.addErrorLog('Reconnect Tầng 3', 'Hết 2 phút nghỉ. Đang bật lại bot để kết nối server...');
+        this.connect();
+      }, 120000);
+      return;
+    }
+
+    // TẦNG 2 (VƯỢT KẸT PACKET 45S): Chờ 48 giây để server tự timeout session cũ
+    if (isSessionStuck || this.stage1Attempts >= 3) {
+      this.reconnectStage = 2;
+      this.stage2Attempts++;
+      const waitMs = 48000;
+      this.statusType = 'off';
+      this.statusText = `TẦNG 2: CHỜ XẢ KẸT PACKET (${Math.round(waitMs / 1000)}s)`;
+      this.nextActionTimestamp = Date.now() + waitMs;
+      this.addErrorLog('Reconnect Tầng 2', `Nghi kẹt session/packet. Chờ 48s vượt ngưỡng timeout server (Lần ${this.stage2Attempts})...`);
+
+      this.timers.reconnect = setTimeout(() => {
+        this.timers.reconnect = null;
+        this.connect();
+      }, waitMs);
+      return;
+    }
+
+    // TẦNG 1 (KẾT NỐI LẠI NHANH): Chờ 6s - 12s
+    this.reconnectStage = 1;
+    this.stage1Attempts++;
+    const waitMs = 6000 + (this.stage1Attempts * 2000) + Math.floor(Math.random() * 1500);
+    this.statusType = 'off';
+    this.statusText = `TẦNG 1: THỬ LẠI (${Math.round(waitMs / 1000)}s)`;
+    this.nextActionTimestamp = Date.now() + waitMs;
+    this.addErrorLog('Reconnect Tầng 1', `Ngắt socket sạch, thử vào lại sau ${Math.round(waitMs / 1000)}s (Lần ${this.stage1Attempts}/3)...`);
+
+    this.timers.reconnect = setTimeout(() => {
+      this.timers.reconnect = null;
+      this.connect();
+    }, waitMs);
+  }
+
+  toJSON() {
+    const remainSec = this.nextActionTimestamp > Date.now()
+      ? Math.ceil((this.nextActionTimestamp - Date.now()) / 1000)
+      : 0;
+
+    return {
+      id: this.id,
+      username: this.username,
+      password: this.password,
+      host: this.host,
+      port: this.port,
+      proxy: this.proxy,
+      toggles: this.toggles,
+      attackLeftIntervalMs: this.attackLeftIntervalMs,
+      attackRightIntervalMs: this.attackRightIntervalMs,
+      hotbarEnabled: this.hotbarEnabled,
+      hotbarHoldDurationSec: this.hotbarHoldDurationSec,
+      isManualStopped: this.isManualStopped,
+      statusType: this.statusType,
+      statusText: remainSec > 0 ? `${this.statusText} [${remainSec}s]` : this.statusText,
+      currentCoords: this.currentCoords,
+      currentPing: this.currentPing,
+      heldItem: this.getHeldItemName(),
+      chatLogs: this.chatLogs,
+      errorLogs: this.errorLogs,
+      mentionLogs: this.mentionLogs
+    };
+  }
 }
-              </div>
-              <button type="submit" class="btn-save">Lưu Thiết Lập Ô Cầm</button>
-            </form>
-          </div>
 
-          <!-- BẬT/TẮT TÍNH NĂNG AUTO -->
-          <div class="card">
-            <h3>Bật / Tắt Lệnh Tự Động & Hoạt Động</h3>
-            <div class="btn-group-responsive">
-              ${renderToggleBtn('afkmode', 'AFK Mode')}
-              ${renderToggleBtn('thien', 'Thiền')}
-              ${renderToggleBtn('quylay', 'Quỳ Lạy')}
-              ${renderToggleBtn('dinhthan', 'Định Thân')}
-              ${renderToggleBtn('quanghao', 'Quang Hào')}
-              ${renderToggleBtn('ngoi', 'Ngồi / Rón Rén')}
-            </div>
-          </div>
+// Khởi tạo Bot đầu tiên từ biến môi trường Render
+function initDefaultBot() {
+  const hostRaw = process.env.BOT_HOST || 'mc.example.com';
+  let h = hostRaw;
+  let p = parseInt(process.env.BOT_PORT) || 25565;
+  if (hostRaw.includes(':')) {
+    const parts = hostRaw.split(':');
+    h = parts[0];
+    p = parseInt(parts[1]) || 25565;
+  }
 
-          <!-- ĐÁNH TRÁI / PHẢI -->
-          <div class="card">
-            <h3>Đánh Liên Tục (Click Mouse)</h3>
-            <div class="btn-group-responsive" style="margin-bottom: 10px;">
-              ${renderToggleBtn('attackLeft', 'Đánh Trái')}
-              ${renderToggleBtn('attackRight', 'Đánh Phải')}
-            </div>
-            <form action="/api/update-click-speed" method="POST" class="form-grid">
-              <div><label>Tốc độ Trái (giây):</label><input type="number" step="0.1" min="0.1" name="leftSpeed" value="${(attackLeftIntervalMs / 1000).toFixed(1)}"></div>
-              <div><label>Tốc độ Phải (giây):</label><input type="number" step="0.1" min="0.1" name="rightSpeed" value="${(attackRightIntervalMs / 1000).toFixed(1)}"></div>
-              <div style="grid-column: 1 / -1;"><button type="submit" class="btn-save">Lưu Tốc Độ Click</button></div>
-            </form>
-          </div>
+  const firstBot = new BotInstance(botIdCounter++, {
+    username: process.env.BOT_USERNAME || 'Kiru Đẹp Trai',
+    password: process.env.BOT_PASSWORD || 'YourPasswordHere',
+    host: h,
+    port: p,
+    proxy: process.env.BOT_PROXY || ''
+  });
+  botsMap.set(firstBot.id, firstBot);
+  firstBot.connect();
+}
 
-          <!-- SKILL -->
-          <div class="card">
-            <h3>Khu Vực Skill</h3>
-            <div class="btn-group-responsive">
-              ${renderToggleBtn('skill1', 'Kỹ Năng 1')}
-              ${renderToggleBtn('skill2', 'Kỹ Năng 2')}
-              ${renderToggleBtn('skill3', 'Kỹ Năng 3')}
-            </div>
-          </div>
+initDefaultBot();
 
-          <!-- CẤU HÌNH TÀI KHOẢN & PROXY -->
-          <form action="/api/update-config" method="POST">
-            <div class="card">
-              <h3>Cấu Hình Đăng Nhập, Server & Proxy</h3>
-              <div class="form-grid">
-                <div><label>Tên Nhân Vật:</label><input type="text" name="username" value="${BOT_USERNAME}" required autocomplete="off"></div>
-                <div><label>Mật Khẩu:</label><input type="password" name="password" value="${BOT_PASSWORD}" required autocomplete="off"></div>
-              </div>
-              <div style="margin-top: 10px;">
-                <label>IP Server (Host:Port):</label>
-                <input type="text" name="host" value="${BOT_HOST}${BOT_PORT && BOT_PORT !== 25565 ? ':' + BOT_PORT : ''}" required autocomplete="off">
-              </div>
-              <div style="margin-top: 10px;">
-                <label>SOCKS5 Proxy (Bỏ trống nếu dùng trực tiếp Render IP):</label>
-                <input type="text" name="proxy" value="${BOT_PROXY}" placeholder="ip:port hoặc username:password@ip:port" autocomplete="off">
-              </div>
-              <button type="submit" class="btn-save">Lưu Cấu Hình & Kết Nối Lại</button>
-            </div>
-          </form>
+// ============================================================================
+// REST API CHO GIAO DIỆN DESKTOP ĐA CỬA SỔ
+// ============================================================================
+app.get('/api/ping', (req, res) => res.send('PONG_OK'));
 
-          <div class="card">
-            <h3>Nhật Ký Nhắc Tên [${BOT_USERNAME}]</h3>
-            <div class="kiru-box">
-              ${botMentionLogs.length > 0 ? botMentionLogs.map(function(k) { return "<div>[" + k.time + "] " + k.text + "</div>"; }).join('') : '<i>Chưa có tin nhắn nào...</i>'}
-            </div>
-          </div>
-        </div>
+app.get('/api/state', (req, res) => {
+  const uptimeMin = Math.floor((Date.now() - systemStartTime) / 60000);
+  const ramMb = (process.memoryUsage().heapUsed / 1024 / 1024).toFixed(1);
+  const bots = Array.from(botsMap.values()).map(b => b.toJSON());
+  res.json({ uptimeMin, ramMb, bots });
+});
 
-        <div>
-          <div class="card">
-            <h3>Lịch Sử Ping</h3>
-            <p style="word-break: break-all; margin:0;"><code>${pingLogs.length > 0 ? pingLogs.map(function(p) { return "[" + p.time + ":" + p.ping + "ms]"; }).join(' ➔ ') : 'Đang thu thập...'}</code></p>
-          </div>
-          <div class="card">
-            <h3>Chat Server (Realtime)</h3>
-            <div class="chat-box">
-              ${serverChatLogs.length > 0 ? serverChatLogs.map(function(l) { return "<div>" + l + "</div>"; }).join('') : '<i>Chưa có nhật ký...</i>'}
-            </div>
-          </div>
-          <div class="card">
-            <h3>Nhật Ký Lỗi Phát Sinh</h3>
-            <div class="error-box">
-              ${errorLogs.length > 0 ? errorLogs.map(function(e) { return "<div>[" + e.time + "] <b>[" + e.type + "]</b>: " + e.details + "</div>"; }).join('') : '<div style="color:var(--accent-green);">Không có lỗi!</div>'}
-            </div>
-          </div>
-        </div>
+app.post('/api/bots/create', (req, res) => {
+  const { username, password, host, proxy } = req.body;
+  let cleanHost = (host || 'mc.example.com').trim();
+  let cleanPort = 25565;
+  if (cleanHost.includes(':')) {
+    const parts = cleanHost.split(':');
+    cleanHost = parts[0];
+    cleanPort = parseInt(parts[1]) || 25565;
+  }
+
+  const newBot = new BotInstance(botIdCounter++, {
+    username: (username || `Bot_${botIdCounter}`).trim(),
+    password: (password || '123456').trim(),
+    host: cleanHost,
+    port: cleanPort,
+    proxy: (proxy || '').trim()
+  });
+  botsMap.set(newBot.id, newBot);
+  newBot.connect();
+  res.json({ ok: true, bot: newBot.toJSON() });
+});
+
+app.delete('/api/bots/:id', (req, res) => {
+  const id = parseInt(req.params.id);
+  const instance = botsMap.get(id);
+  if (instance) {
+    instance.fullStop('ĐÃ XÓA');
+    botsMap.delete(id);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/bots/:id/config', (req, res) => {
+  const instance = botsMap.get(parseInt(req.params.id));
+  if (!instance) return res.status(404).json({ error: 'Không tìm thấy bot' });
+
+  const { username, password, host, proxy } = req.body;
+  if (username && username.trim()) instance.username = username.trim();
+  if (password && password.trim()) instance.password = password.trim();
+  if (proxy !== undefined) instance.proxy = proxy.trim();
+
+  if (host && host.trim()) {
+    const cleanHost = host.trim();
+    if (cleanHost.includes(':')) {
+      const parts = cleanHost.split(':');
+      instance.host = parts[0];
+      instance.port = parseInt(parts[1]) || 25565;
+    } else {
+      instance.host = cleanHost;
+      instance.port = 25565;
+    }
+  }
+
+  instance.addErrorLog('CẤU HÌNH', `Đã lưu cấu hình mới [${instance.username}] (Proxy: ${instance.proxy || 'Trực tiếp'}).`);
+  instance.isManualStopped = false;
+  instance.reconnectStage = 1;
+  instance.stage1Attempts = 0;
+  instance.stage2Attempts = 0;
+  instance.disconnectStartTime = null;
+  instance.connect();
+  res.json({ ok: true });
+});
+
+app.post('/api/bots/:id/toggle/:feature', (req, res) => {
+  const instance = botsMap.get(parseInt(req.params.id));
+  const feat = req.params.feature;
+  if (!instance || !instance.toggles.hasOwnProperty(feat)) return res.status(404).json({ error: 'Invalid' });
+
+  instance.toggles[feat] = !instance.toggles[feat];
+  const stateVal = instance.toggles[feat];
+  instance.addChatLog(`[CÀI ĐẶT] ${feat.toUpperCase()} ➔ ${stateVal ? 'BẬT' : 'TẮT'}`);
+
+  if (instance.bot && instance.bot.entity && instance.bot._client?.state === 'play' && !instance.isManualStopped) {
+    if (feat === 'thien') instance.enqueueChat('/thien', true);
+    if (feat === 'skill1' && stateVal) instance.enqueueChat('/kinang_1', true);
+    if (feat === 'skill2' && stateVal) instance.enqueueChat('/kinang_2', true);
+    if (feat === 'skill3' && stateVal) instance.enqueueChat('/kinang_3', true);
+    if (feat === 'fightSkill1' && stateVal) instance.enqueueChat('/fightingskill_1', true);
+    if (feat === 'fightSkill2' && stateVal) instance.enqueueChat('/fightingskill_2', true);
+    if (feat === 'fightSkill3' && stateVal) instance.enqueueChat('/fightingskill_3', true);
+
+    instance.restartLoops();
+  }
+  res.json({ ok: true, state: stateVal });
+});
+
+app.post('/api/bots/:id/command', (req, res) => {
+  const instance = botsMap.get(parseInt(req.params.id));
+  if (!instance) return res.status(404).json({ error: 'Not found' });
+  const { command } = req.body;
+  if (command && !instance.isManualStopped) {
+    instance.enqueueChat(command, false);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/bots/:id/hotbar', (req, res) => {
+  const instance = botsMap.get(parseInt(req.params.id));
+  if (!instance) return res.status(404).json({ error: 'Not found' });
+  const { duration, slots } = req.body;
+  if (duration && parseInt(duration) >= 1) instance.hotbarHoldDurationSec = parseInt(duration);
+  if (Array.isArray(slots) && slots.length === 9) {
+    instance.hotbarEnabled = slots.map(Boolean);
+  }
+  instance.addChatLog(`[HOTBAR] Cập nhật luân chuyển ô (${instance.hotbarHoldDurationSec}s)`);
+  instance.restartLoops();
+  res.json({ ok: true });
+});
+
+app.post('/api/bots/:id/click-speed', (req, res) => {
+  const instance = botsMap.get(parseInt(req.params.id));
+  if (!instance) return res.status(404).json({ error: 'Not found' });
+  const left = parseFloat(req.body.leftSpeed);
+  const right = parseFloat(req.body.rightSpeed);
+  if (!isNaN(left) && left >= 0.1) instance.attackLeftIntervalMs = Math.round(left * 1000);
+  if (!isNaN(right) && right >= 0.1) instance.attackRightIntervalMs = Math.round(right * 1000);
+  instance.restartLoops();
+  res.json({ ok: true });
+});
+
+app.post('/api/bots/:id/power', (req, res) => {
+  const instance = botsMap.get(parseInt(req.params.id));
+  if (!instance) return res.status(404).json({ error: 'Not found' });
+  if (instance.isManualStopped) {
+    instance.isManualStopped = false;
+    instance.reconnectStage = 1;
+    instance.stage1Attempts = 0;
+    instance.stage2Attempts = 0;
+    instance.disconnectStartTime = null;
+    instance.addErrorLog('THỦ CÔNG', 'Đã BẬT lại Bot từ bảng điều khiển.');
+    instance.connect();
+  } else {
+    instance.addErrorLog('THỦ CÔNG', 'Đã TẮT Bot từ bảng điều khiển.');
+    instance.fullStop('ĐÃ TẮT THỦ CÔNG');
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/bots/:id/clear-logs', (req, res) => {
+  const instance = botsMap.get(parseInt(req.params.id));
+  if (instance) {
+    if (req.body.type === 'error') instance.errorLogs.length = 0;
+    if (req.body.type === 'mention') instance.mentionLogs.length = 0;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/hard-restart', (req, res) => {
+  res.json({ ok: true });
+  setTimeout(() => process.exit(1), 500);
+});
+
+// ============================================================================
+// GIAO DIỆN DESKTOP ĐA CỬA SỔ / ĐA TAB ĐỘC LẬP
+// ============================================================================
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Kiru Multi-Bot Desktop OS</title>
+  <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-dark: #030712;
+      --win-bg: rgba(13, 19, 36, 0.94);
+      --win-header: rgba(30, 41, 59, 0.95);
+      --cyan: #38bdf8;
+      --pink: #f43f5e;
+      --purple: #c084fc;
+      --green: #4ade80;
+      --yellow: #fbbf24;
+      --border: rgba(56, 189, 248, 0.35);
+    }
+    * { box-sizing: border-box; user-select: none; }
+    input, textarea, code, .log-box { user-select: text; }
+    body {
+      margin: 0; padding: 0;
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      background: radial-gradient(circle at 20% 20%, #0f172a 0%, #020617 100%);
+      color: #f8fafc;
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* TOP BAR */
+    .top-bar {
+      height: 46px;
+      background: rgba(15, 23, 42, 0.92);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      z-index: 9999;
+      backdrop-filter: blur(10px);
+    }
+    .brand {
+      font-family: 'Orbitron', sans-serif;
+      font-weight: 800;
+      font-size: 1.1rem;
+      background: linear-gradient(90deg, #38bdf8, #f43f5e, #c084fc);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .sys-stats { display: flex; gap: 12px; align-items: center; font-size: 0.8rem; color: #94a3b8; }
+    .sys-pill { background: rgba(0,0,0,0.45); padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.1); }
+    .btn-add-bot {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      color: #fff; border: 1px solid #38bdf8; padding: 6px 14px;
+      border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.82rem;
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.4);
+    }
+    .btn-add-bot:hover { filter: brightness(1.15); }
+
+    /* DESKTOP AREA */
+    #desktop {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      background-image: radial-gradient(rgba(56, 189, 248, 0.08) 1px, transparent 1px);
+      background-size: 28px 28px;
+    }
+
+    /* DRAGGABLE WINDOW */
+    .bot-window {
+      position: absolute;
+      width: 680px;
+      max-width: 96vw;
+      height: 560px;
+      max-height: calc(100vh - 105px);
+      background: var(--win-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 18px 45px rgba(0, 0, 0, 0.75), 0 0 20px rgba(56, 189, 248, 0.15);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      transition: box-shadow 0.15s;
+    }
+    .bot-window.active-win {
+      border-color: #38bdf8;
+      box-shadow: 0 22px 55px rgba(0, 0, 0, 0.85), 0 0 25px rgba(56, 189, 248, 0.35);
+    }
+    .bot-window.maximized {
+      top: 4px !important; left: 4px !important;
+      width: calc(100vw - 8px) !important;
+      height: calc(100vh - 96px) !important;
+    }
+    .bot-window.minimized { display: none !important; }
+
+    .win-titlebar {
+      height: 38px;
+      background: var(--win-header);
+      border-bottom: 1px solid rgba(255,255,255,0.1);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      cursor: grab;
+    }
+    .win-titlebar:active { cursor: grabbing; }
+    .win-title { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 0.85rem; }
+    .dot-status { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    .dot-on { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+    .dot-off { background: #f43f5e; box-shadow: 0 0 8px #f43f5e; }
+    .dot-pause { background: #fbbf24; }
+    .dot-sleep { background: #c084fc; box-shadow: 0 0 8px #c084fc; }
+
+    .win-controls { display: flex; gap: 6px; }
+    .win-btn {
+      width: 26px; height: 24px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.15);
+      background: rgba(15, 23, 42, 0.8); color: #e2e8f0; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; font-size: 0.75rem; font-weight: bold;
+    }
+    .win-btn:hover { background: rgba(56, 189, 248, 0.3); }
+    .win-btn.close:hover { background: #dc2626; color: #fff; }
+
+    /* WINDOW TABS */
+    .win-tabs {
+      display: flex;
+      background: rgba(2, 6, 23, 0.7);
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+      padding: 0 8px;
+    }
+    .tab-btn {
+      padding: 8px 14px; font-size: 0.78rem; font-weight: 700; color: #94a3b8;
+      background: transparent; border: none; border-bottom: 2px solid transparent;
+      cursor: pointer;
+    }
+    .tab-btn.active { color: #38bdf8; border-bottom-color: #38bdf8; background: rgba(56, 189, 248, 0.08); }
+
+    .win-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      font-size: 0.82rem;
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* CONTROLS & CARDS INSIDE WINDOW */
+    .telemetry-grid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px;
+    }
+    .tele-box {
+      background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.08);
+      padding: 6px 10px; border-radius: 8px;
+    }
+    .tele-lbl { font-size: 0.65rem; color: #94a3b8; text-transform: uppercase; font-weight: 700; }
+    .tele-val { font-size: 0.8rem; font-weight: 700; color: #f8fafc; margin-top: 2px; word-break: break-all; }
+
+    .section-box {
+      background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 10px; padding: 10px; margin-bottom: 10px;
+    }
+    .section-title { font-size: 0.76rem; font-weight: 800; color: var(--cyan); margin-bottom: 8px; text-transform: uppercase; }
+
+    .btn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 6px; }
+    .act-btn {
+      padding: 8px 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.15);
+      font-weight: 700; font-size: 0.76rem; cursor: pointer; color: #fff; text-align: center;
+      transition: transform 0.1s;
+    }
+    .act-btn:active { transform: scale(0.97); }
+    .btn-on { background: linear-gradient(135deg, #16a34a, #15803d); border-color: #4ade80; }
+    .btn-off { background: linear-gradient(135deg, #334155, #1e293b); color: #cbd5e1; }
+    .btn-danger { background: linear-gradient(135deg, #dc2626, #991b1b); }
+    .btn-primary { background: linear-gradient(135deg, #0284c7, #0369a1); }
+    .btn-purple { background: linear-gradient(135deg, #9333ea, #6b21a8); }
+
+    .input-row { display: flex; gap: 6px; margin-bottom: 8px; }
+    .form-2col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+    input[type="text"], input[type="password"], input[type="number"] {
+      width: 100%; padding: 7px 10px; border-radius: 6px;
+      border: 1px solid rgba(255,255,255,0.18); background: rgba(0,0,0,0.65);
+      color: #fff; font-size: 0.8rem; outline: none;
+    }
+    input:focus { border-color: var(--cyan); }
+    label { display: block; font-size: 0.72rem; color: #94a3b8; margin-bottom: 3px; font-weight: 600; }
+
+    .hotbar-row { display: grid; grid-template-columns: repeat(9, 1fr); gap: 4px; margin: 6px 0 8px; }
+    .hb-cell {
+      background: rgba(0,0,0,0.55); border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 6px; padding: 5px 2px; text-align: center; font-size: 0.7rem;
+    }
+
+    .log-box {
+      background: rgba(0,0,0,0.75); border: 1px solid rgba(56, 189, 248, 0.25);
+      border-radius: 8px; padding: 8px; height: 210px; overflow-y: auto;
+      font-family: monospace; font-size: 0.76rem; color: #38bdf8;
+    }
+    .log-box.err { color: #f87171; border-color: rgba(244, 63, 94, 0.3); height: 150px; }
+
+    /* TASKBAR BOTTOM */
+    .taskbar {
+      height: 44px;
+      background: rgba(10, 15, 28, 0.96);
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      padding: 0 10px;
+      gap: 8px;
+      overflow-x: auto;
+      z-index: 9999;
+    }
+    .task-item {
+      display: flex; align-items: center; gap: 6px;
+      padding: 5px 12px; border-radius: 7px;
+      background: rgba(30, 41, 59, 0.75); border: 1px solid rgba(255,255,255,0.12);
+      color: #e2e8f0; font-size: 0.78rem; font-weight: 700; cursor: pointer;
+      white-space: nowrap;
+    }
+    .task-item.active { background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; color: #fff; }
+
+    /* MODAL CREATE BOT */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.75);
+      display: none; align-items: center; justify-content: center; z-index: 10000;
+    }
+    .modal-card {
+      width: 420px; max-width: 92vw; background: #0f172a;
+      border: 1px solid #38bdf8; border-radius: 12px; padding: 18px;
+      box-shadow: 0 0 30px rgba(56, 189, 248, 0.35);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- TOP SYSTEM BAR -->
+  <div class="top-bar">
+    <div class="brand">KIRU MULTI-BOT OS</div>
+    <div class="sys-stats">
+      <div class="sys-pill">Uptime: <b id="sys-uptime" style="color:#38bdf8;">0p</b></div>
+      <div class="sys-pill">RAM: <b id="sys-ram" style="color:#4ade80;">0 MB</b></div>
+      <button class="btn-add-bot" onclick="openCreateModal()">+ Tạo Bot Mới</button>
+      <button class="act-btn btn-danger" style="padding:6px 10px;" onclick="hardRestart()">Reset App</button>
+    </div>
+  </div>
+
+  <!-- DESKTOP WORKSPACE -->
+  <div id="desktop"></div>
+
+  <!-- BOTTOM TASKBAR -->
+  <div class="taskbar" id="taskbar"></div>
+
+  <!-- MODAL TẠO BOT MỚI -->
+  <div class="modal-backdrop" id="create-modal">
+    <div class="modal-card">
+      <h3 style="margin:0 0 12px; color:#38bdf8; font-size:1rem;">+ Thêm Tài Khoản Bot Mới</h3>
+      <div class="form-2col">
+        <div><label>Tên Nhân Vật:</label><input type="text" id="new-user" placeholder="VD: Kiru_Clone1"></div>
+        <div><label>Mật Khẩu (/l):</label><input type="password" id="new-pass" placeholder="Mật khẩu server"></div>
       </div>
-    </body>
-    </html>
+      <div style="margin-bottom:8px;">
+        <label>IP Server (Host:Port):</label>
+        <input type="text" id="new-host" placeholder="VD: vangioinetwork.xyz">
+      </div>
+      <div style="margin-bottom:14px;">
+        <label>SOCKS5 Proxy riêng (Chống trùng IP):</label>
+        <input type="text" id="new-proxy" placeholder="ip:port hoặc user:pass@ip:port (Bỏ trống = IP Render)">
+      </div>
+      <div style="display:flex; gap:8px; justify-content:flex-end;">
+        <button class="act-btn btn-off" onclick="closeCreateModal()">Hủy</button>
+        <button class="act-btn btn-primary" onclick="submitCreateBot()">Khởi Tạo & Kết Nối</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let zIndexCounter = 100;
+    let activeWinId = null;
+    const windowStates = {}; // Lưu vị trí x, y, tab đang mở, trạng thái thu nhỏ/phóng to
+
+    function openCreateModal() { document.getElementById('create-modal').style.display = 'flex'; }
+    function closeCreateModal() { document.getElementById('create-modal').style.display = 'none'; }
+
+    async function submitCreateBot() {
+      const username = document.getElementById('new-user').value.trim();
+      const password = document.getElementById('new-pass').value.trim();
+      const host = document.getElementById('new-host').value.trim();
+      const proxy = document.getElementById('new-proxy').value.trim();
+      if (!username || !host) return alert('Vui lòng nhập Tên nhân vật và IP Server!');
+
+      closeCreateModal();
+      const res = await fetch('/api/bots/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, host, proxy })
+      });
+      const data = await res.json();
+      if (data.ok && data.bot) {
+        activeWinId = data.bot.id;
+      }
+      fetchState();
+    }
+
+    async function deleteBot(id) {
+      if (!confirm('Xóa hẳn cửa sổ Bot này và ngắt kết nối?')) return;
+      await fetch('/api/bots/' + id, { method: 'DELETE' });
+      const el = document.getElementById('win-' + id);
+      if (el) el.remove();
+      delete windowStates[id];
+      fetchState();
+    }
+
+    async function toggleFeature(id, feat) {
+      await fetch('/api/bots/' + id + '/toggle/' + feat, { method: 'POST' });
+      fetchState();
+    }
+
+    async function togglePower(id) {
+      await fetch('/api/bots/' + id + '/power', { method: 'POST' });
+      fetchState();
+    }
+
+    async function sendChat(id) {
+      const input = document.getElementById('cmd-input-' + id);
+      const cmd = input.value.trim();
+      if (!cmd) return;
+      input.value = '';
+      await fetch('/api/bots/' + id + '/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd })
+      });
+      fetchState();
+    }
+
+    async function quickCmd(id, cmd) {
+      await fetch('/api/bots/' + id + '/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd })
+      });
+      fetchState();
+    }
+
+    async function saveConfig(id) {
+      const username = document.getElementById('cfg-user-' + id).value;
+      const password = document.getElementById('cfg-pass-' + id).value;
+      const host = document.getElementById('cfg-host-' + id).value;
+      const proxy = document.getElementById('cfg-proxy-' + id).value;
+      await fetch('/api/bots/' + id + '/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, host, proxy })
+      });
+      fetchState();
+    }
+
+    async function saveHotbar(id) {
+      const duration = document.getElementById('hb-dur-' + id).value;
+      const slots = [];
+      for (let i = 0; i < 9; i++) {
+        slots.push(document.getElementById('hb-' + id + '-' + i).checked);
+      }
+      await fetch('/api/bots/' + id + '/hotbar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ duration, slots })
+      });
+      fetchState();
+    }
+
+    async function saveClickSpeed(id) {
+      const leftSpeed = document.getElementById('spd-l-' + id).value;
+      const rightSpeed = document.getElementById('spd-r-' + id).value;
+      await fetch('/api/bots/' + id + '/click-speed', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ leftSpeed, rightSpeed })
+      });
+      fetchState();
+    }
+
+    async function clearLogs(id, type) {
+      await fetch('/api/bots/' + id + '/clear-logs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type })
+      });
+      fetchState();
+    }
+
+    async function hardRestart() {
+      if (!confirm('Khởi động lại toàn bộ ứng dụng Render?')) return;
+      await fetch('/api/hard-restart', { method: 'POST' });
+    }
+
+    // QUẢN LÝ CỬA SỔ DESKTOP (FOCUS, KÉO THẢ, THU NHỎ, PHÓNG TO, CHUYỂN TAB)
+    function focusWindow(id) {
+      activeWinId = id;
+      zIndexCounter++;
+      document.querySelectorAll('.bot-window').forEach(w => w.classList.remove('active-win'));
+      const win = document.getElementById('win-' + id);
+      if (win) {
+        win.classList.remove('minimized');
+        win.classList.add('active-win');
+        win.style.zIndex = zIndexCounter;
+        if (windowStates[id]) windowStates[id].minimized = false;
+      }
+      renderTaskbarOnly();
+    }
+
+    function toggleMinimize(id, e) {
+      if (e) e.stopPropagation();
+      const win = document.getElementById('win-' + id);
+      if (!win) return;
+      const st = windowStates[id];
+      st.minimized = !st.minimized;
+      if (st.minimized) {
+        win.classList.add('minimized');
+        if (activeWinId === id) activeWinId = null;
+      } else {
+        focusWindow(id);
+      }
+      renderTaskbarOnly();
+    }
+
+    function toggleMaximize(id, e) {
+      if (e) e.stopPropagation();
+      const win = document.getElementById('win-' + id);
+      if (!win) return;
+      const st = windowStates[id];
+      st.maximized = !st.maximized;
+      win.classList.toggle('maximized', st.maximized);
+      focusWindow(id);
+    }
+
+    function switchTab(id, tabName) {
+      windowStates[id].tab = tabName;
+      const win = document.getElementById('win-' + id);
+      if (!win) return;
+      win.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+      win.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.dataset.pane === tabName));
+    }
+
+    function makeDraggable(winEl, titlebarEl, id) {
+      let isDragging = false, startX, startY, origLeft, origTop;
+      titlebarEl.addEventListener('mousedown', (e) => {
+        if (e.target.closest('.win-controls')) return;
+        focusWindow(id);
+        if (windowStates[id].maximized) return;
+        isDragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        origLeft = winEl.offsetLeft;
+        origTop = winEl.offsetTop;
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (!isDragging) return;
+        const newLeft = Math.max(0, origLeft + (e.clientX - startX));
+        const newTop = Math.max(0, origTop + (e.clientY - startY));
+        winEl.style.left = newLeft + 'px';
+        winEl.style.top = newTop + 'px';
+        windowStates[id].left = newLeft;
+        windowStates[id].top = newTop;
+      });
+      window.addEventListener('mouseup', () => { isDragging = false; });
+    }
+
+    let latestBotsData = [];
+
+    function renderTaskbarOnly() {
+      const tb = document.getElementById('taskbar');
+      tb.innerHTML = latestBotsData.map(b => {
+        const isAct = activeWinId === b.id && !windowStates[b.id]?.minimized;
+        return \`
+          <div class="task-item \${isAct ? 'active' : ''}" onclick="focusWindow(\${b.id})">
+            <span class="dot-status dot-\${b.statusType}"></span>
+            <span>\${b.username}</span>
+          </div>
+        \`;
+      }).join('');
+    }
+
+    function buildWindowDOM(b) {
+      const offset = ((b.id - 1) % 6) * 32;
+      windowStates[b.id] = {
+        left: 24 + offset,
+        top: 18 + offset,
+        tab: 'control',
+        minimized: false,
+        maximized: false
+      };
+      if (!activeWinId) activeWinId = b.id;
+
+      const win = document.createElement('div');
+      win.id = 'win-' + b.id;
+      win.className = 'bot-window' + (activeWinId === b.id ? ' active-win' : '');
+      win.style.left = windowStates[b.id].left + 'px';
+      win.style.top = windowStates[b.id].top + 'px';
+      win.style.zIndex = ++zIndexCounter;
+      win.addEventListener('mousedown', () => focusWindow(b.id));
+
+      win.innerHTML = \`
+        <div class="win-titlebar" id="tb-\${b.id}">
+          <div class="win-title">
+            <span class="dot-status dot-\${b.statusType}" id="dot-\${b.id}"></span>
+            <span id="wtitle-\${b.id}">\${b.username} — \${b.statusText}</span>
+          </div>
+          <div class="win-controls">
+            <button class="win-btn" title="Thu nhỏ" onclick="toggleMinimize(\${b.id}, event)">_</button>
+            <button class="win-btn" title="Phóng to" onclick="toggleMaximize(\${b.id}, event)">□</button>
+            <button class="win-btn close" title="Xóa Bot" onclick="deleteBot(\${b.id})">✕</button>
+          </div>
+        </div>
+        <div class="win-tabs">
+          <button class="tab-btn active" data-tab="control" onclick="switchTab(\${b.id}, 'control')">Điều Khiển & Skill</button>
+          <button class="tab-btn" data-tab="hotbar" onclick="switchTab(\${b.id}, 'hotbar')">Ô Công Cụ & Click</button>
+          <button class="tab-btn" data-tab="logs" onclick="switchTab(\${b.id}, 'logs')">Chat & Nhật Ký Lỗi</button>
+          <button class="tab-btn" data-tab="config" onclick="switchTab(\${b.id}, 'config')">Cấu Hình & Proxy IP</button>
+        </div>
+        <div class="win-body">
+          <!-- TAB 1: ĐIỀU KHIỂN & SKILL -->
+          <div class="tab-pane active" data-pane="control">
+            <div class="telemetry-grid">
+              <div class="tele-box"><div class="tele-lbl">Server</div><div class="tele-val" id="tele-srv-\${b.id}"></div></div>
+              <div class="tele-box"><div class="tele-lbl">Proxy IP</div><div class="tele-val" style="color:#fbbf24;" id="tele-prx-\${b.id}"></div></div>
+              <div class="tele-box"><div class="tele-lbl">Ping / Tọa Độ</div><div class="tele-val" style="color:#38bdf8;" id="tele-pos-\${b.id}"></div></div>
+            </div>
+
+            <div class="input-row">
+              <input type="text" id="cmd-input-\${b.id}" placeholder="Gửi lệnh hoặc chat vào server..." onkeydown="if(event.key==='Enter') sendChat(\${b.id})">
+              <button class="act-btn btn-primary" onclick="sendChat(\${b.id})">Gửi</button>
+            </div>
+
+            <div class="section-box">
+              <div class="section-title">Thao Tác Nhanh & Trạng Thái</div>
+              <div class="btn-grid">
+                <button class="act-btn" id="btn-pwr-\${b.id}" onclick="togglePower(\${b.id})"></button>
+                <button class="act-btn" id="btn-thien-\${b.id}" onclick="toggleFeature(\${b.id}, 'thien')"></button>
+                <button class="act-btn" id="btn-ngoi-\${b.id}" onclick="toggleFeature(\${b.id}, 'ngoi')"></button>
+                <button class="act-btn btn-purple" onclick="quickCmd(\${b.id}, '[inv]')">Túi Đồ [inv]</button>
+                <button class="act-btn btn-danger" onclick="quickCmd(\${b.id}, '/tusat')">Tự Sát (/tusat)</button>
+              </div>
+            </div>
+
+            <div class="section-box">
+              <div class="section-title">Kỹ Năng Cơ Bản (Lặp 10s)</div>
+              <div class="btn-grid">
+                <button class="act-btn" id="btn-sk1-\${b.id}" onclick="toggleFeature(\${b.id}, 'skill1')"></button>
+                <button class="act-btn" id="btn-sk2-\${b.id}" onclick="toggleFeature(\${b.id}, 'skill2')"></button>
+                <button class="act-btn" id="btn-sk3-\${b.id}" onclick="toggleFeature(\${b.id}, 'skill3')"></button>
+              </div>
+            </div>
+
+            <div class="section-box">
+              <div class="section-title">Fighting Skill Tự Động (/fightingskill_1..3 — Lặp 10s)</div>
+              <div class="btn-grid">
+                <button class="act-btn" id="btn-fsk1-\${b.id}" onclick="toggleFeature(\${b.id}, 'fightSkill1')"></button>
+                <button class="act-btn" id="btn-fsk2-\${b.id}" onclick="toggleFeature(\${b.id}, 'fightSkill2')"></button>
+                <button class="act-btn" id="btn-fsk3-\${b.id}" onclick="toggleFeature(\${b.id}, 'fightSkill3')"></button>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: Ô CÔNG CỤ & CLICK -->
+          <div class="tab-pane" data-pane="hotbar">
+            <div class="section-box">
+              <div class="section-title">Đánh Liên Tục (Click Mouse)</div>
+              <div class="btn-grid" style="margin-bottom:8px;">
+                <button class="act-btn" id="btn-al-\${b.id}" onclick="toggleFeature(\${b.id}, 'attackLeft')"></button>
+                <button class="act-btn" id="btn-ar-\${b.id}" onclick="toggleFeature(\${b.id}, 'attackRight')"></button>
+              </div>
+              <div class="form-2col">
+                <div><label>Tốc độ Trái (giây):</label><input type="number" step="0.1" min="0.1" id="spd-l-\${b.id}" value="\${(b.attackLeftIntervalMs/1000).toFixed(1)}"></div>
+                <div><label>Tốc độ Phải (giây):</label><input type="number" step="0.1" min="0.1" id="spd-r-\${b.id}" value="\${(b.attackRightIntervalMs/1000).toFixed(1)}"></div>
+              </div>
+              <button class="act-btn btn-primary" style="width:100%;" onclick="saveClickSpeed(\${b.id})">Lưu Tốc Độ Click</button>
+            </div>
+
+            <div class="section-box">
+              <div class="section-title">Luân Chuyển Ô Công Cụ (Hotbar 1 ➔ 9)</div>
+              <div class="tele-lbl" style="margin-bottom:6px;">Đang cầm: <span style="color:#fbbf24;" id="tele-item-\${b.id}"></span></div>
+              <label>Thời gian cầm mỗi ô (giây):</label>
+              <input type="number" min="1" id="hb-dur-\${b.id}" value="\${b.hotbarHoldDurationSec}">
+              <div class="hotbar-row">
+                \${[0,1,2,3,4,5,6,7,8].map(i => \`
+                  <div class="hb-cell">
+                    <div>Ô \${i+1}</div>
+                    <input type="checkbox" id="hb-\${b.id}-\${i}" \${b.hotbarEnabled[i] ? 'checked' : ''}>
+                  </div>
+                \`).join('')}
+              </div>
+              <button class="act-btn btn-primary" style="width:100%;" onclick="saveHotbar(\${b.id})">Lưu Thiết Lập Ô Cầm</button>
+            </div>
+          </div>
+
+          <!-- TAB 3: CHAT & LOGS -->
+          <div class="tab-pane" data-pane="logs">
+            <div class="section-title">Chat Server (Realtime)</div>
+            <div class="log-box" id="chat-log-\${b.id}"></div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin:10px 0 6px;">
+              <div class="section-title" style="margin:0; color:#f87171;">Nhật Ký Lỗi & Reconnect 3 Tầng</div>
+              <button class="act-btn btn-off" style="padding:3px 8px; font-size:0.7rem;" onclick="clearLogs(\${b.id}, 'error')">Xóa Lỗi</button>
+            </div>
+            <div class="log-box err" id="err-log-\${b.id}"></div>
+          </div>
+
+          <!-- TAB 4: CẤU HÌNH & PROXY IP -->
+          <div class="tab-pane" data-pane="config">
+            <div class="section-box">
+              <div class="section-title">Tài Khoản, Server & SOCKS5 Proxy Riêng</div>
+              <div class="form-2col">
+                <div><label>Tên Nhân Vật:</label><input type="text" id="cfg-user-\${b.id}" value="\${b.username}"></div>
+                <div><label>Mật Khẩu (/l):</label><input type="password" id="cfg-pass-\${b.id}" value="\${b.password}"></div>
+              </div>
+              <div style="margin-bottom:8px;">
+                <label>IP Server (Host:Port):</label>
+                <input type="text" id="cfg-host-\${b.id}" value="\${b.host}\${b.port !== 25565 ? ':' + b.port : ''}">
+              </div>
+              <div style="margin-bottom:10px;">
+                <label>SOCKS5 Proxy IP (Tránh trùng IP khi chạy nhiều bot):</label>
+                <input type="text" id="cfg-proxy-\${b.id}" value="\${b.proxy}" placeholder="ip:port hoặc user:pass@ip:port">
+              </div>
+              <button class="act-btn btn-primary" style="width:100%;" onclick="saveConfig(\${b.id})">Lưu Cấu Hình & Kết Nối Lại</button>
+            </div>
+          </div>
+        </div>
+      \`;
+
+      document.getElementById('desktop').appendChild(win);
+      makeDraggable(win, document.getElementById('tb-' + b.id), b.id);
+    }
+
+    function updateWindowData(b) {
+      if (!document.getElementById('win-' + b.id)) buildWindowDOM(b);
+
+      document.getElementById('dot-' + b.id).className = 'dot-status dot-' + b.statusType;
+      document.getElementById('wtitle-' + b.id).textContent = \`\${b.username} — \${b.statusText}\`;
+      document.getElementById('tele-srv-' + b.id).textContent = \`\${b.host}:\${b.port}\`;
+      document.getElementById('tele-prx-' + b.id).textContent = b.proxy || 'Trực tiếp (Render IP)';
+      document.getElementById('tele-pos-' + b.id).textContent = \`\${b.currentPing}ms | \${b.currentCoords}\`;
+      document.getElementById('tele-item-' + b.id).textContent = b.heldItem;
+
+      const pwrBtn = document.getElementById('btn-pwr-' + b.id);
+      pwrBtn.className = 'act-btn ' + (b.isManualStopped ? 'btn-on' : 'btn-danger');
+      pwrBtn.textContent = b.isManualStopped ? '▶ BẬT BOT' : '■ TẮT BOT';
+
+      const setToggleUI = (elId, isOn, label) => {
+        const el = document.getElementById(elId);
+        el.className = 'act-btn ' + (isOn ? 'btn-on' : 'btn-off');
+        el.textContent = \`\${label}: \${isOn ? 'BẬT' : 'TẮT'}\`;
+      };
+
+      setToggleUI('btn-thien-' + b.id, b.toggles.thien, 'Thiền (/thien)');
+      setToggleUI('btn-ngoi-' + b.id, b.toggles.ngoi, 'Ngồi / Rón Rén');
+      setToggleUI('btn-sk1-' + b.id, b.toggles.skill1, 'Kỹ Năng 1');
+      setToggleUI('btn-sk2-' + b.id, b.toggles.skill2, 'Kỹ Năng 2');
+      setToggleUI('btn-sk3-' + b.id, b.toggles.skill3, 'Kỹ Năng 3');
+      setToggleUI('btn-fsk1-' + b.id, b.toggles.fightSkill1, 'Fighting Skill 1');
+      setToggleUI('btn-fsk2-' + b.id, b.toggles.fightSkill2, 'Fighting Skill 2');
+      setToggleUI('btn-fsk3-' + b.id, b.toggles.fightSkill3, 'Fighting Skill 3');
+      setToggleUI('btn-al-' + b.id, b.toggles.attackLeft, 'Đánh Trái');
+      setToggleUI('btn-ar-' + b.id, b.toggles.attackRight, 'Đánh Phải');
+
+      document.getElementById('chat-log-' + b.id).innerHTML = b.chatLogs.length
+        ? b.chatLogs.map(l => \`<div>\${l}</div>\`).join('')
+        : '<i>Chưa có tin nhắn...</i>';
+
+      document.getElementById('err-log-' + b.id).innerHTML = b.errorLogs.length
+        ? b.errorLogs.map(e => \`<div>[\${e.time}] <b>[\${e.type}]</b>: \${e.details}</div>\`).join('')
+        : '<span style="color:#4ade80;">Hoạt động ổn định, không có lỗi!</span>';
+    }
+
+    async function fetchState() {
+      try {
+        const res = await fetch('/api/state');
+        const data = await res.json();
+        document.getElementById('sys-uptime').textContent = data.uptimeMin + ' phút';
+        document.getElementById('sys-ram').textContent = data.ramMb + ' MB';
+
+        latestBotsData = data.bots;
+        data.bots.forEach(b => updateWindowData(b));
+        renderTaskbarOnly();
+      } catch (e) {}
+    }
+
+    fetchState();
+    setInterval(fetchState, 2500);
+  </script>
+</body>
+</html>
   `);
 });
 
-app.listen(port, () => console.log(`[HTTP SERVER] Running on port ${port}`));
-
-function stopFeatureLoops() {
-  if (quylayInterval) { clearInterval(quylayInterval); quylayInterval = null; }
-  if (ngoiInterval) { clearInterval(ngoiInterval); ngoiInterval = null; }
-  if (attackLeftInterval) { clearInterval(attackLeftInterval); attackLeftInterval = null; }
-  if (attackRightInterval) { clearInterval(attackRightInterval); attackRightInterval = null; }
-  if (skillLoopInterval) { clearInterval(skillLoopInterval); skillLoopInterval = null; }
-  if (hotbarLoopInterval) { clearInterval(hotbarLoopInterval); hotbarLoopInterval = null; }
-}
-
-function restartLoops() {
-  stopFeatureLoops();
-  if (!bot || !bot.entity || !bot._client || bot._client.state !== 'play' || isManualStopped) return;
-
-  if (toggles.quylay) {
-    quylayInterval = setInterval(() => { if (toggles.quylay) safeChat('/quylay'); }, 47000);
-  }
-  if (toggles.ngoi) {
-    ngoiInterval = setInterval(() => {
-      if (bot && bot.entity && bot._client && bot._client.state === 'play' && !isManualStopped) {
-        try {
-          bot.setControlState('sneak', true);
-          setTimeout(() => { if (bot && bot.entity) bot.setControlState('sneak', false); }, 1200);
-        } catch (e) {}
-      }
-    }, 5000);
-  }
-  if (toggles.attackLeft) {
-    attackLeftInterval = setInterval(() => {
-      if (bot && bot.entity && bot._client && bot._client.state === 'play' && !isManualStopped) {
-        try { bot.swingArm('right'); } catch (e) {}
-      }
-    }, attackLeftIntervalMs);
-  }
-  if (toggles.attackRight) {
-    attackRightInterval = setInterval(() => {
-      if (bot && bot.entity && bot._client && bot._client.state === 'play' && !isManualStopped) {
-        try { bot.activateItem(); } catch (e) {}
-      }
-    }, attackRightIntervalMs);
-  }
-  if (toggles.skill1 || toggles.skill2 || toggles.skill3) {
-    skillLoopInterval = setInterval(() => {
-      if (bot && bot.entity && bot._client && !isManualStopped) {
-        if (toggles.skill1) safeChat('/kinang_1');
-        if (toggles.skill2) safeChat('/kinang_2');
-        if (toggles.skill3) safeChat('/kinang_3');
-      }
-    }, 10000);
-  }
-
-  const activeSlots = hotbarEnabled.map((enabled, idx) => enabled ? idx : -1).filter(idx => idx !== -1);
-  if (activeSlots.length === 1) {
-    try { bot.setQuickBarSlot(activeSlots[0]); } catch (e) {}
-  } else if (activeSlots.length > 1) {
-    hotbarLoopInterval = setInterval(() => {
-      if (bot && bot.entity && bot._client && bot._client.state === 'play' && !isManualStopped) {
-        currentHotbarCycleIndex = (currentHotbarCycleIndex + 1) % activeSlots.length;
-        try { bot.setQuickBarSlot(activeSlots[currentHotbarCycleIndex]); } catch (e) {}
-      }
-    }, hotbarHoldDurationSec * 1000);
-  }
-}
-
-function cleanupBot() {
-  isAutoActionRunning = false;
-  currentCoords = 'Đang xác định...';
-  currentPing = 0;
-
-  stopFeatureLoops(); 
-
-  if (actionTimeout) { clearTimeout(actionTimeout); actionTimeout = null; }
-  if (antiAfkTimeout) { clearTimeout(antiAfkTimeout); antiAfkTimeout = null; }
-
-  [ramGcInterval, posCheckInterval, watchdogInterval, pingInterval].forEach(i => i && clearInterval(i));
-  [reconnectTimeout, loginTimer1, loginTimer2, respawnTimer, commandResponseTimer].forEach(t => t && clearTimeout(t));
-
-  if (bot) {
-    try {
-      bot.removeAllListeners();
-      if (bot._client) bot._client.removeAllListeners();
-      bot.clearControlStates();
-      bot.end(); 
-    } catch (e) {}
-    bot = null;
-  }
-
-  if (global.gc) {
-    try { global.gc(); } catch (e) {}
-  }
-}
-
-function scheduleNextAction() {
-  if (actionTimeout) { clearTimeout(actionTimeout); actionTimeout = null; }
-  if (isManualStopped || !bot || !bot.entity || !bot._client) {
-    isAutoActionRunning = false;
-    return;
-  }
-  isAutoActionRunning = true;
-  lastActionTime = Date.now();
-  const currentBot = bot;
-
-  try {
-    const actionType = Math.floor(Math.random() * 3);
-    if (actionType === 0) currentBot.swingArm('right');
-    else if (actionType === 1) {
-      currentBot.setControlState('sneak', true);
-      setTimeout(() => { if (bot === currentBot && bot.entity) bot.setControlState('sneak', false); }, 200);
-    } else {
-      currentBot.activateItem();
-    }
-  } catch (err) {}
-
-  actionTimeout = setTimeout(scheduleNextAction, Math.floor(5000 + Math.random() * 5000));
-}
-
-function scheduleRandomRotation() {
-  if (antiAfkTimeout) clearTimeout(antiAfkTimeout);
-  if (isManualStopped) return;
-
-  antiAfkTimeout = setTimeout(() => {
-    if (bot && bot.entity && bot.health > 0 && bot._client && bot._client.state === 'play') {
-      try {
-        bot.look(bot.entity.yaw + (Math.random() - 0.5) * 0.3, bot.entity.pitch + (Math.random() - 0.5) * 0.1, true);
-      } catch (e) {}
-    }
-    scheduleRandomRotation();
-  }, Math.floor(15000 + Math.random() * 20000));
-}
-
-function executeActiveFeaturesOnSpawn() {
-  if (!bot || !bot.entity || !bot._client || isManualStopped) return;
-  let delay = 1000;
-  
-  if (toggles.afkmode) { setTimeout(() => safeChat('/afkmode vao'), delay); delay += 1200; }
-  if (toggles.thien) { setTimeout(() => safeChat('/thien'), delay); delay += 1200; }
-  if (toggles.quylay) { setTimeout(() => safeChat('/quylay'), delay); delay += 1200; }
-  if (toggles.dinhthan) { setTimeout(() => safeChat('/dinhthan'), delay); delay += 1200; }
-  if (toggles.quanghao) { setTimeout(() => safeChat('/quanghao'), delay); delay += 1200; }
-
-  setTimeout(() => { restartLoops(); }, delay + 500);
-}
-
-function createBot() {
-  if (isManualStopped) return;
-  cleanupBot();
-  isFirstSpawn = true;
-  lastTimeAge = 0;
-  lastTimeAgeUpdate = Date.now();
-
-  const currentOptions = {
-    host: BOT_HOST,
-    port: BOT_PORT,
-    username: BOT_USERNAME,
-    hideErrors: false,
-    checkTimeoutInterval: 60 * 1000, 
-    keepAlive: true,
-    physicsEnabled: true,
-    viewDistance: 'tiny'
-  };
-
-  // NẾU CÓ CẤU HÌNH PROXY SOCKS5 -> SỬ DỤNG PROXY ĐỂ TRÁNH LỖI TRÙNG IP TRÊN RENDER
-  if (BOT_PROXY && BOT_PROXY.trim() !== '') {
-    currentOptions.connect = (client) => {
-      let proxyHost = BOT_PROXY;
-      let proxyPort = 1080;
-      let proxyUser = undefined;
-      let proxyPass = undefined;
-
-      try {
-        if (BOT_PROXY.includes('@')) {
-          const parts = BOT_PROXY.split('@');
-          const auth = parts[0].split(':');
-          proxyUser = auth[0];
-          proxyPass = auth[1];
-          const serverParts = parts[1].split(':');
-          proxyHost = serverParts[0];
-          proxyPort = parseInt(serverParts[1]) || 1080;
-        } else if (BOT_PROXY.includes(':')) {
-          const parts = BOT_PROXY.split(':');
-          proxyHost = parts[0];
-          proxyPort = parseInt(parts[1]) || 1080;
-        }
-
-        SocksClient.createConnection({
-          proxy: {
-            host: proxyHost,
-            port: proxyPort,
-            type: 5,
-            userId: proxyUser,
-            password: proxyPass
-          },
-          command: 'connect',
-          destination: {
-            host: BOT_HOST,
-            port: BOT_PORT
-          }
-        }, (err, info) => {
-          if (err) {
-            addErrorLog('Proxy Error', err.message);
-            client.emit('error', err);
-            return;
-          }
-          client.setSocket(info.socket);
-          client.emit('connect');
-        });
-      } catch (proxyErr) {
-        addErrorLog('Proxy Parse Error', proxyErr.message);
-      }
-    };
-  }
-
-  console.log(`
-[HỆ THỐNG] Kết nối đến ${BOT_HOST}:${BOT_PORT} (Proxy: ${BOT_PROXY || 'Không'}) với tên [${BOT_USERNAME}]...`);
-
-  try {
-    bot = mineflayer.createBot(currentOptions);
-    bot.setMaxListeners(0);
-
-    if (bot._client) {
-      bot._client.setMaxListeners(0);
-      bot._client.on('error', (err) => {
-        addErrorLog('Socket Error', err.message || err.code || 'Lỗi TCP Socket');
-      });
-    }
-  } catch (err) {
-    addErrorLog('Init Failed', err.message);
-    handleReconnect();
-    return;
-  }
-
-  bot.on('spawn', () => {
-    console.log('[LOG] Bot đã vào game!');
-    addChatLog('Kết nối ổn định thành công!');
-    triggerChatWindow(12000);
-    consecutiveFailures = 0;
-    currentReconnectDelay = 10000;
-
-    if (isFirstSpawn) {
-      isFirstSpawn = false;
-
-      loginTimer1 = setTimeout(() => {
-        if (bot && bot._client && !isManualStopped) {
-          bot.chat(`/l ${BOT_PASSWORD}`);
-          triggerChatWindow(4000);
-        }
-      }, 3500);
-
-      loginTimer2 = setTimeout(() => {
-        if (bot && bot.entity && bot._client && !isManualStopped) {
-          executeActiveFeaturesOnSpawn();
-          scheduleNextAction();
-          scheduleRandomRotation();
-        }
-      }, 7000);
-
-      ramGcInterval = setInterval(() => {
-        if (bot && bot.entities) {
-          const myPos = bot.entity ? bot.entity.position : null;
-          Object.keys(bot.entities).forEach(id => {
-            const ent = bot.entities[id];
-            if (!ent || !myPos || (ent.position && ent.position.distanceTo(myPos) > 12) || ent.id !== bot.entity?.id) {
-              delete bot.entities[id];
-            }
-          });
-        }
-        if (global.gc) { try { global.gc(); } catch (e) {} }
-      }, 15000);
-
-      pingInterval = setInterval(() => {
-        if (bot && bot.player) {
-          currentPing = bot.player.ping || 0;
-          addPingLog(currentPing);
-        }
-      }, 10000);
-
-      posCheckInterval = setInterval(() => {
-        if (bot && bot.entity && bot.entity.position) {
-          const pos = bot.entity.position;
-          currentCoords = `X: ${pos.x.toFixed(1)}, Y: ${pos.y.toFixed(1)}, Z: ${pos.z.toFixed(1)}`;
-        }
-      }, 5000);
-
-      watchdogInterval = setInterval(() => {
-        if (!bot || isManualStopped) return;
-        if (!isAutoActionRunning || Date.now() - lastActionTime > 20000) scheduleNextAction();
-
-        if (bot.time) {
-          if (bot.time.age === lastTimeAge) {
-            if (Date.now() - lastTimeAgeUpdate > 45000) {
-              addErrorLog('Watchdog', 'Kẹt Packet thế giới > 45s. Tiến hành Reconnect...');
-              handleReconnect();
-            }
-          } else {
-            lastTimeAge = bot.time.age;
-            lastTimeAgeUpdate = Date.now();
-          }
-        }
-      }, 15000);
-    }
-  });
-
-  bot.on('death', () => {
-    addChatLog('Bot tử vong! Chờ hồi sinh...');
-    addErrorLog('Event Chết', 'Bot tử vong');
-
-    respawnTimer = setTimeout(() => {
-      if (bot && bot._client && !isManualStopped) {
-        try { bot.respawn(); } catch (e) {}
-      }
-      setTimeout(() => {
-        if (bot && bot.entity && bot._client && !isManualStopped) {
-          executeActiveFeaturesOnSpawn();
-          scheduleNextAction();
-          scheduleRandomRotation();
-        }
-      }, 4500);
-    }, 4000);
-  });
-
-  bot.on('message', (message) => {
-    try {
-      const text = message.toString().trim();
-      if (!text) return;
-      const lowerText = text.toLowerCase();
-
-      if (lowerText.includes(BOT_USERNAME.toLowerCase())) {
-        addBotMentionLog(text);
-      }
-
-      if (text.includes('█') || lowerText.includes('hồi chiêu') || lowerText.includes('cooldown')) return;
-
-      addChatLog(text);
-    } catch (e) {}
-  });
-
-  bot.on('end', (reason) => {
-    stopFeatureLoops();
-    addErrorLog('Mất Kết Nối (End)', `Server ngắt socket: ${reason}`);
-    handleReconnect();
-  });
-
-  bot.on('error', (err) => {
-    stopFeatureLoops();
-    addErrorLog('Mineflayer Error', err.message || err.toString());
-  });
-
-  bot.on('kicked', (reason) => {
-    stopFeatureLoops();
-    const reasonStr = typeof reason === 'string' ? reason : JSON.stringify(reason);
-    addErrorLog('Bị Server Kick', reasonStr);
-    
-    if (reasonStr.includes('IP') || reasonStr.includes('đã có người') || reasonStr.includes('LƯU DỮ LIỆU')) {
-      currentReconnectDelay = 25000;
-    }
-    handleReconnect();
-  });
-}
-
-function handleReconnect() {
-  if (isManualStopped || isReconnecting) return;
-  isReconnecting = true;
-  cleanupBot();
-
-  consecutiveFailures++;
-
-  if (consecutiveFailures >= 12) {
-    addErrorLog('CẢNH BÁO NẶNG', 'Mất kết nối liên tục 12 lần. Khởi động lại App...');
-    setTimeout(() => { process.exit(1); }, 3000);
-    return;
-  }
-
-  const jitter = Math.floor(Math.random() * 3000);
-  const waitTime = currentReconnectDelay + jitter;
-
-  console.log(`Chờ ${Math.round(waitTime / 1000)}s để tái kết nối...`);
-  
-  reconnectTimeout = setTimeout(() => {
-    isReconnecting = false;
-    currentReconnectDelay = Math.min(currentReconnectDelay * 1.25, 30000);
-    createBot();
-  }, waitTime);
-}
-
-createBot();
+app.listen(port, () => console.log(`[HTTP SERVER] Kiru Multi-Bot OS running on port ${port}`));
 
 process.on('uncaughtException', (err) => {
-  addErrorLog('Uncaught Exception', `${err.message} (${err.code || 'NO_CODE'})`);
-  try { handleReconnect(); } catch(e) {}
+  console.error('[Uncaught Exception]', err.message);
 });
 
 process.on('unhandledRejection', (reason) => {
-  addErrorLog('Unhandled Rejection', String(reason));
+  console.error('[Unhandled Rejection]', String(reason));
 });
-
-
