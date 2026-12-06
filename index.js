@@ -27,7 +27,7 @@ class BotInstance {
     this.id = id;
     this.username = config.username || `Bot_${id}`;
     this.password = config.password || 'YourPasswordHere';
-    this.host = config.host || 'mc.example.com';
+    this.host = config.host || 'vangioinetwork.xyz';
     this.port = parseInt(config.port) || 25565;
     this.proxy = config.proxy || ''; // ip:port hoặc user:pass@ip:port (SOCKS5)
 
