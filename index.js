@@ -16,12 +16,13 @@ process.env.TZ = 'Asia/Ho_Chi_Minh';
 const systemStartTime = Date.now();
 const botsMap = new Map();
 let botIdCounter = 1;
-let lastJoinDispatchTime = 0;
+let lastBot1JoinTime = 0;
 let lastCommandDispatchTime = 0;
 
-// Kho proxy dự phòng tự động cho Bot 2+ nếu người dùng để trống Proxy
+// Kho proxy dự phòng riêng cho Bot 2+ (không bao giờ dùng cho Bot 1)
 let autoProxyPool = [];
 let lastProxyFetchTime = 0;
+let isFetchingProxyPool = false;
 const badProxies = new Map(); // proxy -> expireTimestamp
 
 function getVNTime() {
@@ -42,17 +43,34 @@ function isIgnorableSocketError(err) {
   return (
     code === 'EPIPE' ||
     code === 'ECONNRESET' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENETUNREACH' ||
     code === 'ERR_STREAM_WRITE_AFTER_END' ||
     msg.includes('epipe') ||
     msg.includes('econnreset') ||
-    msg.includes('socket closed')
+    msg.includes('econnrefused') ||
+    msg.includes('timed out') ||
+    msg.includes('socket closed') ||
+    msg.includes('proxy')
+  );
+}
+
+function isWrongPasswordKick(reason) {
+  const raw = String(reason || '').toLowerCase();
+  const norm = normalizeText(reason);
+  return (
+    raw.includes('sᴀɪ ᴍậᴛ ᴋʜẩᴜ') ||
+    norm.includes('sai mat khau') ||
+    norm.includes('wrong password') ||
+    norm.includes('invalid password')
   );
 }
 
 function isDuplicateIpKick(reason) {
   const raw = String(reason || '').toLowerCase();
   const norm = normalizeText(reason);
-  // Bắt cả chữ thường, có dấu, không dấu và ký tự kiểu Unicode small-caps của server
   return (
     raw.includes('ᴄùɴɢ ɪᴘ') ||
     raw.includes('ɴɢườɪ ᴋʜáᴄ') ||
@@ -112,104 +130,148 @@ function parseProxyString(raw) {
   };
 }
 
-// Kiểm tra nhanh SOCKS5 proxy có thông tới server Minecraft trong 4.5s không
-async function testSocks5Proxy(proxyStr, targetHost, targetPort) {
-  const parsed = parseProxyString(proxyStr);
-  if (!parsed) return false;
-  try {
-    const info = await SocksClient.createConnection({
-      proxy: {
-        host: parsed.host,
-        port: parsed.port,
-        type: 5,
-        userId: parsed.userId,
-        password: parsed.password
-      },
-      command: 'connect',
-      destination: { host: targetHost, port: targetPort },
-      timeout: 4500
+// Kiểm tra proxy có mở cổng TCP/SOCKS5 thật không (nhanh, ít bị kẹt lâu)
+function checkProxyReachable(proxyStr, timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    const parsed = parseProxyString(proxyStr);
+    if (!parsed) return resolve(false);
+
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      resolve(ok);
+    };
+
+    const sock = net.connect({ host: parsed.host, port: parsed.port });
+    sock.setTimeout(timeoutMs);
+
+    sock.on('connect', () => {
+      // Thử bắt tay SOCKS5 greeting cơ bản (0x05, 1 method: 0x00 no-auth)
+      try {
+        sock.write(Buffer.from([0x05, 0x01, 0x00]));
+      } catch (e) {
+        sock.destroy();
+        finish(false);
+        return;
+      }
+      sock.once('data', (chunk) => {
+        sock.destroy();
+        finish(Boolean(chunk && chunk.length >= 2 && chunk[0] === 0x05));
+      });
     });
-    if (info && info.socket) {
-      info.socket.destroy();
-    }
-    return true;
-  } catch (e) {
-    return false;
-  }
+
+    sock.on('timeout', () => {
+      sock.destroy();
+      finish(false);
+    });
+
+    sock.on('error', () => {
+      sock.destroy();
+      finish(false);
+    });
+  });
 }
 
-// Nạp danh sách proxy dự phòng từ ENV (BACKUP_PROXIES="ip:port,ip2:port2") hoặc nguồn public SOCKS5
-async function refreshAutoProxyPool() {
+// Nạp danh sách proxy dự phòng (ưu tiên BACKUP_PROXIES trong ENV, sau đó mới lấy nguồn SOCKS5 công cộng)
+async function refreshAutoProxyPool(force = false) {
   const now = Date.now();
-  if (autoProxyPool.length > 5 && now - lastProxyFetchTime < 10 * 60 * 1000) {
+  if (!force && autoProxyPool.length >= 5 && now - lastProxyFetchTime < 8 * 60 * 1000) {
     return autoProxyPool;
   }
+  if (isFetchingProxyPool) {
+    return autoProxyPool;
+  }
+
+  isFetchingProxyPool = true;
   lastProxyFetchTime = now;
 
-  const list = [];
-  if (process.env.BACKUP_PROXIES) {
-    process.env.BACKUP_PROXIES.split(/[\s,;]+/).forEach(p => {
-      if (p && p.includes(':')) list.push(p.trim());
-    });
-  }
+  try {
+    const list = [];
+    if (process.env.BACKUP_PROXIES) {
+      process.env.BACKUP_PROXIES.split(/[\s,;]+/).forEach((p) => {
+        if (p && p.includes(':')) list.push(p.trim());
+      });
+    }
 
-  const sources = [
-    'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt',
-    'https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt',
-    'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt'
-  ];
+    const sources = [
+      'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt',
+      'https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt',
+      'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt',
+      'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=4000&country=all'
+    ];
 
-  for (const url of sources) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timer);
-      if (res.ok) {
-        const text = await res.text();
-        text.split(/\r?\n/).forEach(line => {
-          const clean = line.trim();
-          if (/^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(clean)) {
-            list.push(clean);
-          }
-        });
-      }
-    } catch (e) {}
-  }
+    for (const url of sources) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4500);
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) {
+          const text = await res.text();
+          text.split(/\r?\n/).forEach((line) => {
+            const clean = line.trim();
+            if (/^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(clean)) {
+              list.push(clean);
+            }
+          });
+        }
+      } catch (e) {}
+    }
 
-  const unique = Array.from(new Set(list));
-  // Trộn ngẫu nhiên để không đụng proxy nhau
-  for (let i = unique.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [unique[i], unique[j]] = [unique[j], unique[i]];
+    // Giữ BACKUP_PROXIES lên đầu, phần còn lại trộn ngẫu nhiên
+    const envSet = new Set(
+      (process.env.BACKUP_PROXIES || '')
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+    const envList = list.filter((p) => envSet.has(p));
+    const pubList = Array.from(new Set(list.filter((p) => !envSet.has(p))));
+
+    for (let i = pubList.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pubList[i], pubList[j]] = [pubList[j], pubList[i]];
+    }
+
+    autoProxyPool = Array.from(new Set([...envList, ...pubList])).slice(0, 300);
+    return autoProxyPool;
+  } finally {
+    isFetchingProxyPool = false;
   }
-  autoProxyPool = unique.slice(0, 250);
-  return autoProxyPool;
 }
 
-async function pickWorkingAutoProxy(targetHost, targetPort, usedProxiesSet) {
-  const pool = await refreshAutoProxyPool();
-  const now = Date.now();
+async function pickNextCandidateProxy(usedProxiesSet) {
+  let pool = await refreshAutoProxyPool(false);
+  if (pool.length === 0) {
+    pool = await refreshAutoProxyPool(true);
+  }
 
+  const now = Date.now();
   for (const [k, exp] of badProxies.entries()) {
     if (exp <= now) badProxies.delete(k);
   }
 
-  const candidates = pool.filter(p => !badProxies.has(p) && !usedProxiesSet.has(p)).slice(0, 24);
-  // Kiểm tra song song từng cụm 6 proxy để tìm cực nhanh
+  const candidates = pool.filter((p) => !badProxies.has(p) && !usedProxiesSet.has(p)).slice(0, 30);
   for (let i = 0; i < candidates.length; i += 6) {
     const batch = candidates.slice(i, i + 6);
-    const results = await Promise.all(
-      batch.map(async (p) => ((await testSocks5Proxy(p, targetHost, targetPort)) ? p : null))
+    const checks = await Promise.all(
+      batch.map(async (p) => ((await checkProxyReachable(p, 2400)) ? p : null))
     );
-    const found = results.find(Boolean);
-    if (found) return found;
-    batch.forEach(p => badProxies.set(p, Date.now() + 15 * 60 * 1000));
+    const alive = checks.find(Boolean);
+    if (alive) return alive;
+    batch.forEach((p) => badProxies.set(p, Date.now() + 12 * 60 * 1000));
   }
+
+  // Nếu toàn bộ danh sách tạm thời bị đánh dấu xấu, thử lại 1 vài proxy cũ chưa dùng
+  const fallbackList = pool.filter((p) => !usedProxiesSet.has(p)).slice(0, 8);
+  for (const p of fallbackList) {
+    if (await checkProxyReachable(p, 2600)) return p;
+  }
+
   return null;
 }
 
-// Phân giải SRV để lấy đúng host/port server Minecraft
 async function resolveMinecraftEndpoint(host, portNum) {
   const cleanHost = (host || '').trim();
   const fallbackPort = parseInt(portNum, 10) || 25565;
@@ -236,17 +298,20 @@ async function resolveMinecraftEndpoint(host, portNum) {
 }
 
 // ============================================================================
-// LỚP QUẢN LÝ TỪNG BOT ĐỘC LẬP (HỖ TRỢ ĐA BOT + AUTO PROXY CHO BOT 2+)
+// LỚP QUẢN LÝ TỪNG BOT ĐỘC LẬP
+// - Bot 1 (id === 1): Luôn kết nối mặc định (trực tiếp hoặc proxy tay nếu tự điền)
+// - Bot 2+ (id > 1): Tự dò mọi cách kết nối độc lập, không ảnh hưởng Bot 1
 // ============================================================================
 class BotInstance {
   constructor(id, config = {}) {
     this.id = id;
+    this.isPrimaryBot = id === 1;
     this.username = config.username || `Bot_${id}`;
     this.password = config.password || 'YourPasswordHere';
     this.host = config.host || 'vangioinetwork.xyz';
     this.port = parseInt(config.port, 10) || 25565;
     this.proxy = config.proxy || ''; // Proxy người dùng nhập tay
-    this.activeAutoProxy = ''; // Proxy tự động cấp nếu trùng IP
+    this.activeAutoProxy = ''; // Proxy tự động cấp cho Bot 2+
 
     this.toggles = {
       thien: false,
@@ -269,6 +334,7 @@ class BotInstance {
 
     this.bot = null;
     this.isManualStopped = false;
+    this.isConnecting = false;
     this.isFirstSpawn = true;
     this.statusText = 'KHỞI TẠO';
     this.statusType = 'off';
@@ -278,7 +344,7 @@ class BotInstance {
     this.stage2Attempts = 0;
     this.disconnectStartTime = null;
     this.nextActionTimestamp = 0;
-    this.needAutoProxy = false;
+    this.preferDirectFallbackForBot2 = false;
 
     this.priorityQueue = [];
     this.autoQueue = [];
@@ -322,8 +388,9 @@ class BotInstance {
 
   getEffectiveProxyDisplay() {
     if (this.proxy) return this.proxy;
-    if (this.activeAutoProxy) return `Auto: ${this.activeAutoProxy}`;
-    return 'Trực tiếp (Render IP)';
+    if (this.isPrimaryBot) return 'Mặc định (Trực tiếp)';
+    if (this.activeAutoProxy) return `Auto SOCKS5: ${this.activeAutoProxy}`;
+    return this.preferDirectFallbackForBot2 ? 'Dự phòng (Trực tiếp)' : 'Auto SOCKS5 (Đang dò)';
   }
 
   addChatLog(msg) {
@@ -337,7 +404,7 @@ class BotInstance {
     const detailStr = String(details);
     const sig = `${type}|${detailStr}`;
     const now = Date.now();
-    if (sig === this._lastErrorSignature && now - this._lastErrorTime < 1200) {
+    if (sig === this._lastErrorSignature && now - this._lastErrorTime < 2500) {
       return;
     }
     this._lastErrorSignature = sig;
@@ -429,7 +496,7 @@ class BotInstance {
   }
 
   stopFeatureLoops() {
-    Object.keys(this.intervals).forEach(k => {
+    Object.keys(this.intervals).forEach((k) => {
       if (this.intervals[k]) {
         clearInterval(this.intervals[k]);
         this.intervals[k] = null;
@@ -480,7 +547,7 @@ class BotInstance {
       }, skillIntervalMs);
     }
 
-    const activeSlots = this.hotbarEnabled.map((enabled, idx) => enabled ? idx : -1).filter(idx => idx !== -1);
+    const activeSlots = this.hotbarEnabled.map((enabled, idx) => (enabled ? idx : -1)).filter((idx) => idx !== -1);
     if (activeSlots.length === 1) {
       try { this.bot.setQuickBarSlot(activeSlots[0]); } catch (e) {}
     } else if (activeSlots.length > 1) {
@@ -503,7 +570,7 @@ class BotInstance {
     this.highPingCount = 0;
 
     const timerKeysToClear = ['action', 'entityTrim', 'posCheck', 'watchdog', 'ping', 'login1', 'login2', 'respawn', 'queue', 'stagger'];
-    timerKeysToClear.forEach(k => {
+    timerKeysToClear.forEach((k) => {
       if (this.timers[k]) {
         clearTimeout(this.timers[k]);
         clearInterval(this.timers[k]);
@@ -512,17 +579,18 @@ class BotInstance {
     });
 
     if (this.bot) {
-      try {
-        this.bot.removeAllListeners();
-        if (this.bot._client) {
-          this.bot._client.on('error', () => {});
-          this.bot._client.removeAllListeners('kicked');
-          this.bot._client.removeAllListeners('end');
-          this.bot._client.end();
-        }
-        this.bot.end();
-      } catch (e) {}
+      const oldBot = this.bot;
       this.bot = null;
+      try {
+        oldBot.removeAllListeners();
+        if (oldBot._client) {
+          oldBot._client.on('error', () => {});
+          oldBot._client.removeAllListeners('kicked');
+          oldBot._client.removeAllListeners('end');
+          oldBot._client.end();
+        }
+        oldBot.end();
+      } catch (e) {}
     }
 
     if (global.gc) {
@@ -532,6 +600,7 @@ class BotInstance {
 
   fullStop(reasonText = 'ĐÃ TẮT THỦ CÔNG') {
     this.isManualStopped = true;
+    this.isConnecting = false;
     this.statusType = 'pause';
     this.statusText = reasonText;
     this.nextActionTimestamp = 0;
@@ -569,25 +638,50 @@ class BotInstance {
     this.restartLoops();
   }
 
-  // Kiểm tra xem có bot nào khác đang dùng IP trực tiếp của Render trên cùng server không
-  hasOtherDirectBotOnSameServer() {
-    for (const other of botsMap.values()) {
-      if (other.id === this.id) continue;
-      if (other.isManualStopped) continue;
-      if (other.host === this.host && other.port === this.port) {
-        if (!other.proxy && !other.activeAutoProxy) {
-          return true;
-        }
-      }
+  // Chọn đường kết nối cho Bot hiện tại:
+  // - Bot 1: Luôn giữ kết nối mặc định (hoặc proxy nếu tự nhập tay)
+  // - Bot 2+: Ưu tiên proxy tay (nếu có), nếu không thì tự dò SOCKS5 sống, luân phiên thử đường dự phòng khi cần
+  async selectConnectionPlanForBot(endpoint) {
+    if (this.proxy) {
+      return { mode: 'manual_proxy', proxyStr: this.proxy };
     }
-    return false;
+
+    if (this.isPrimaryBot) {
+      return { mode: 'default_direct', proxyStr: '' };
+    }
+
+    // Với Bot 2+: luân phiên giữa dò SOCKS5 proxy và thử đường trực tiếp dự phòng để không bị kẹt ở 1 hướng
+    if (this.preferDirectFallbackForBot2) {
+      this.preferDirectFallbackForBot2 = false;
+      return { mode: 'bot2_direct_fallback', proxyStr: '' };
+    }
+
+    this.statusText = 'ĐANG DÒ PROXY CHO BOT 2+...';
+    const used = new Set();
+    for (const b of botsMap.values()) {
+      if (b.id === this.id) continue;
+      if (b.proxy) used.add(b.proxy);
+      if (b.activeAutoProxy) used.add(b.activeAutoProxy);
+    }
+
+    const foundProxy = await pickNextCandidateProxy(used);
+    if (foundProxy) {
+      this.activeAutoProxy = foundProxy;
+      this.preferDirectFallbackForBot2 = true;
+      return { mode: 'auto_socks5', proxyStr: foundProxy };
+    }
+
+    this.activeAutoProxy = '';
+    this.preferDirectFallbackForBot2 = false;
+    return { mode: 'bot2_direct_fallback', proxyStr: '' };
   }
 
   async connect() {
-    if (this.isManualStopped) return;
+    if (this.isManualStopped || this.isConnecting) return;
     if (this.timers.reconnect) { clearTimeout(this.timers.reconnect); this.timers.reconnect = null; }
     if (this.timers.sleep2Min) { clearTimeout(this.timers.sleep2Min); this.timers.sleep2Min = null; }
 
+    this.isConnecting = true;
     this.cleanupSocketOnly();
     this.isFirstSpawn = true;
     this.lastTimeAge = 0;
@@ -595,42 +689,40 @@ class BotInstance {
     this.statusType = 'off';
     this.statusText = `ĐANG KẾT NỐI (Tầng ${this.reconnectStage})...`;
 
-    // Giãn nhịp 5.5s giữa các lần kết nối để tránh nghẽn CPU/RAM trên Render Free
-    const now = Date.now();
-    const minGap = 5500;
-    const waitStagger = Math.max(0, lastJoinDispatchTime + minGap - now);
-    lastJoinDispatchTime = now + waitStagger;
-
-    if (waitStagger > 0) {
-      await new Promise(resolve => {
-        this.timers.stagger = setTimeout(resolve, waitStagger);
+    // Chỉ giãn cách nhẹ cho Bot 1 để giữ ổn định; Bot 2+ tự chạy độc lập, không chặn Bot 1
+    if (this.isPrimaryBot) {
+      const now = Date.now();
+      const gap = Math.max(0, lastBot1JoinTime + 3000 - now);
+      lastBot1JoinTime = now + gap;
+      if (gap > 0) {
+        await new Promise((resolve) => {
+          this.timers.stagger = setTimeout(resolve, gap);
+        });
+      }
+    } else {
+      await new Promise((resolve) => {
+        this.timers.stagger = setTimeout(resolve, 1500);
       });
-      if (this.isManualStopped) return;
+    }
+
+    if (this.isManualStopped) {
+      this.isConnecting = false;
+      return;
     }
 
     const endpoint = await resolveMinecraftEndpoint(this.host, this.port);
-
-    // Nếu người dùng không nhập proxy thủ công, mà đã có bot khác dùng IP Render hoặc vừa bị kick trùng IP -> tự tìm proxy riêng
-    if (!this.proxy && (this.needAutoProxy || this.hasOtherDirectBotOnSameServer())) {
-      this.statusText = 'ĐANG TÌM PROXY RIÊNG CHO BOT...';
-      const used = new Set();
-      for (const b of botsMap.values()) {
-        if (b.proxy) used.add(b.proxy);
-        if (b.activeAutoProxy) used.add(b.activeAutoProxy);
-      }
-      const foundProxy = await pickWorkingAutoProxy(endpoint.host, endpoint.port, used);
-      if (this.isManualStopped) return;
-      if (foundProxy) {
-        this.activeAutoProxy = foundProxy;
-        this.needAutoProxy = false;
-        this.addErrorLog('AUTO PROXY', `Đã tự gán SOCKS5 Proxy riêng [${foundProxy}] để tránh trùng IP.`);
-      } else {
-        this.activeAutoProxy = '';
-      }
+    if (this.isManualStopped) {
+      this.isConnecting = false;
+      return;
     }
 
-    const effectiveProxyStr = this.proxy || this.activeAutoProxy || '';
-    const parsedProxy = parseProxyString(effectiveProxyStr);
+    const plan = await this.selectConnectionPlanForBot(endpoint);
+    if (this.isManualStopped) {
+      this.isConnecting = false;
+      return;
+    }
+
+    const parsedProxy = parseProxyString(plan.proxyStr);
 
     const attachSocketGuards = (sock) => {
       if (!sock) return;
@@ -669,40 +761,52 @@ class BotInstance {
 
     if (parsedProxy) {
       options.connect = (client) => {
-        SocksClient.createConnection({
-          proxy: {
-            host: parsedProxy.host,
-            port: parsedProxy.port,
-            type: 5,
-            userId: parsedProxy.userId,
-            password: parsedProxy.password
+        SocksClient.createConnection(
+          {
+            proxy: {
+              host: parsedProxy.host,
+              port: parsedProxy.port,
+              type: 5,
+              userId: parsedProxy.userId,
+              password: parsedProxy.password
+            },
+            command: 'connect',
+            destination: { host: endpoint.host, port: endpoint.port },
+            timeout: 8000
           },
-          command: 'connect',
-          destination: { host: endpoint.host, port: endpoint.port },
-          timeout: 12000
-        }, (err, info) => {
-          if (err) {
-            if (this.activeAutoProxy) {
-              badProxies.set(this.activeAutoProxy, Date.now() + 20 * 60 * 1000);
-              this.activeAutoProxy = '';
-              this.needAutoProxy = true;
+          (err, info) => {
+            if (err) {
+              if (!this.proxy && this.activeAutoProxy) {
+                badProxies.set(this.activeAutoProxy, Date.now() + 15 * 60 * 1000);
+                this.activeAutoProxy = '';
+              }
+              if (this.isPrimaryBot && !isIgnorableSocketError(err)) {
+                this.addErrorLog('Proxy Error', `${err.message} (code=${err.code || 'NONE'})`);
+              }
+              if (client && typeof client.emit === 'function') {
+                client.emit('error', err);
+              }
+              return;
             }
-            if (!isIgnorableSocketError(err)) {
-              this.addErrorLog('Proxy Error', `${err.message} (code=${err.code || 'NONE'})`);
-            }
-            client.emit('error', err);
-            return;
+            attachSocketGuards(info.socket);
+            client.setSocket(info.socket);
+            client.emit('connect');
           }
-          attachSocketGuards(info.socket);
-          client.setSocket(info.socket);
-          client.emit('connect');
-        });
+        );
       };
     } else {
       options.connect = (client) => {
         const socket = net.connect({ host: endpoint.host, port: endpoint.port });
+        socket.setTimeout(10000);
         attachSocketGuards(socket);
+        socket.on('timeout', () => {
+          socket.destroy();
+          if (client && typeof client.emit === 'function') {
+            client.emit('error', new Error('Kết nối tới server quá hạn'));
+          }
+        });
         socket.on('connect', () => {
+          socket.setTimeout(0);
           client.setSocket(socket);
           client.emit('connect');
         });
@@ -717,15 +821,19 @@ class BotInstance {
         this.bot._client.setMaxListeners(25);
         this.bot._client.on('error', (err) => {
           if (isIgnorableSocketError(err)) return;
-          const msg = `${err.message || 'Lỗi TCP'} (code=${err.code || 'NONE'})`;
-          this.addErrorLog('Socket Error', msg);
+          if (this.isPrimaryBot) {
+            this.addErrorLog('Socket Error', `${err.message || 'Lỗi TCP'} (code=${err.code || 'NONE'})`);
+          }
         });
       }
     } catch (err) {
+      this.isConnecting = false;
       this.addErrorLog('Khởi Tạo Lỗi', `${err.message} (code=${err.code || 'NONE'})`);
       this.handleReconnect('Lỗi khởi tạo client');
       return;
     }
+
+    this.isConnecting = false;
 
     this.bot.on('spawn', () => {
       this.statusType = 'on';
@@ -739,7 +847,7 @@ class BotInstance {
 
       if (this.isFirstSpawn) {
         this.isFirstSpawn = false;
-        const extraDelay = (this.id - 1) * 2200;
+        const extraDelay = this.isPrimaryBot ? 0 : 1200;
 
         this.timers.login1 = setTimeout(() => {
           if (this.bot && this.bot._client && !this.isManualStopped) {
@@ -832,7 +940,7 @@ class BotInstance {
         const lowerText = text.toLowerCase();
 
         const aliases = [this.username.toLowerCase(), 'zang', 'kiru'].filter(Boolean);
-        if (aliases.some(alias => lowerText.includes(alias))) {
+        if (aliases.some((alias) => lowerText.includes(alias))) {
           this.addMentionLog(text);
         }
 
@@ -843,13 +951,18 @@ class BotInstance {
 
     this.bot.on('kicked', (reason) => {
       const reasonStr = typeof reason === 'string' ? reason : JSON.stringify(reason);
+      if (isWrongPasswordKick(reasonStr)) {
+        this.addErrorLog('Sai Mật Khẩu', 'Mật khẩu /l không đúng. Đã tạm dừng reconnect cho bot này.');
+        this.fullStop('SAI MẬT KHẨU - TẠM DỪNG');
+        return;
+      }
       this.addErrorLog('Bị Kick', reasonStr);
       this.handleReconnect(reasonStr);
     });
 
     this.bot.on('end', (reason) => {
       const reasonStr = String(reason || 'Socket đóng');
-      if (!isIgnorableSocketError({ message: reasonStr })) {
+      if (this.isPrimaryBot && !isIgnorableSocketError({ message: reasonStr })) {
         this.addErrorLog('Ngắt Kết Nối', `Lý do: ${reasonStr}`);
       }
       this.handleReconnect(reasonStr);
@@ -860,6 +973,7 @@ class BotInstance {
     if (this.isManualStopped) return;
     if (this.timers.reconnect || this.timers.sleep2Min) return;
 
+    this.isConnecting = false;
     this.cleanupSocketOnly();
 
     if (!this.disconnectStartTime) {
@@ -869,31 +983,27 @@ class BotInstance {
     const elapsedSinceDisconnect = Date.now() - this.disconnectStartTime;
     const reasonLower = String(reason).toLowerCase();
 
-    // Nếu bị kick trùng IP -> bật cờ tìm/đổi SOCKS5 proxy cho lần kết nối kế tiếp
-    if (isDuplicateIpKick(reason)) {
+    if (!this.isPrimaryBot && !this.proxy && isDuplicateIpKick(reason)) {
       if (this.activeAutoProxy) {
         badProxies.set(this.activeAutoProxy, Date.now() + 20 * 60 * 1000);
         this.activeAutoProxy = '';
       }
-      if (!this.proxy) {
-        this.needAutoProxy = true;
-      }
     }
 
     const isSessionStuck =
-      isDuplicateIpKick(reason) ||
       reasonLower.includes('lưu dữ liệu') ||
       reasonLower.includes('packet') ||
       reasonLower.includes('time out') ||
       reasonLower.includes('socket') ||
       reasonLower.includes('econnreset');
 
+    // Giãn thời gian nghỉ khi lỗi kéo dài để tránh ra vào liên tục
     if (elapsedSinceDisconnect >= 120000 || (this.reconnectStage === 2 && this.stage2Attempts >= 2)) {
       this.reconnectStage = 3;
       this.statusType = 'sleep';
-      this.statusText = 'TẦNG 3: TẮT BOT NGHỈ 2 PHÚT';
+      this.statusText = 'TẦNG 3: NGHỈ GIÃN CÁCH 2 PHÚT';
       this.nextActionTimestamp = Date.now() + 120000;
-      this.addErrorLog('Reconnect Tầng 3', 'Tắt bot nghỉ 2 phút (giữ nguyên setting), sau đó tự bật lại...', { stage: 3 });
+      this.addErrorLog('Reconnect Tầng 3', 'Tạm nghỉ 2 phút để tránh ra vào liên tục, sau đó tự thử lại...', { stage: 3 });
 
       this.timers.sleep2Min = setTimeout(() => {
         this.timers.sleep2Min = null;
@@ -903,37 +1013,19 @@ class BotInstance {
         this.stage1Attempts = 0;
         this.stage2Attempts = 0;
         this.reconnectStage = 1;
-        this.addErrorLog('Reconnect Tầng 3', 'Hết 2 phút nghỉ. Đang bật lại bot...', { stage: 1 });
         this.connect();
       }, 120000);
-      return;
-    }
-
-    // Nếu trùng IP và chưa có proxy tay -> thử tìm proxy mới sau 10s thay vì đợi 48s
-    if (isDuplicateIpKick(reason) && !this.proxy) {
-      this.reconnectStage = 1;
-      this.stage1Attempts++;
-      const waitMs = 10000;
-      this.statusType = 'off';
-      this.statusText = 'TẦNG 1: ĐỔI PROXY KHÁC (10s)';
-      this.nextActionTimestamp = Date.now() + waitMs;
-      this.addErrorLog('Reconnect Tầng 1', 'Trùng IP! Đang đổi SOCKS5 Proxy khác sau 10s...', { stage: 1 });
-
-      this.timers.reconnect = setTimeout(() => {
-        this.timers.reconnect = null;
-        this.connect();
-      }, waitMs);
       return;
     }
 
     if (isSessionStuck || this.stage1Attempts >= 3) {
       this.reconnectStage = 2;
       this.stage2Attempts++;
-      const waitMs = 48000;
+      const waitMs = this.isPrimaryBot ? 48000 : 30000;
       this.statusType = 'off';
-      this.statusText = `TẦNG 2: CHỜ XẢ KẸT PACKET (${Math.round(waitMs / 1000)}s)`;
+      this.statusText = `TẦNG 2: CHỜ GIÃN NHỊP (${Math.round(waitMs / 1000)}s)`;
       this.nextActionTimestamp = Date.now() + waitMs;
-      this.addErrorLog('Reconnect Tầng 2', `Chờ 48s tránh kẹt packet/socket (Lần ${this.stage2Attempts})...`, { stage: 2 });
+      this.addErrorLog('Reconnect Tầng 2', `Chờ ${Math.round(waitMs / 1000)}s trước khi thử đường tiếp theo (Lần ${this.stage2Attempts})...`, { stage: 2 });
 
       this.timers.reconnect = setTimeout(() => {
         this.timers.reconnect = null;
@@ -944,11 +1036,10 @@ class BotInstance {
 
     this.reconnectStage = 1;
     this.stage1Attempts++;
-    const waitMs = 9000 + (this.stage1Attempts * 3000);
+    const waitMs = this.isPrimaryBot ? (9000 + (this.stage1Attempts * 3000)) : (14000 + (this.stage1Attempts * 4000));
     this.statusType = 'off';
-    this.statusText = `TẦNG 1: THỬ LẠI (${Math.round(waitMs / 1000)}s)`;
+    this.statusText = `TẦNG 1: DÒ KẾT NỐI (${Math.round(waitMs / 1000)}s)`;
     this.nextActionTimestamp = Date.now() + waitMs;
-    this.addErrorLog('Reconnect Tầng 1', `Thử kết nối lại sau ${Math.round(waitMs / 1000)}s (Lần ${this.stage1Attempts}/3)...`, { stage: 1 });
 
     this.timers.reconnect = setTimeout(() => {
       this.timers.reconnect = null;
@@ -963,6 +1054,7 @@ class BotInstance {
 
     return {
       id: this.id,
+      isPrimaryBot: this.isPrimaryBot,
       username: this.username,
       password: this.password,
       host: this.host,
@@ -1016,7 +1108,7 @@ initDefaultBot();
 function buildFullState() {
   const uptimeMin = Math.floor((Date.now() - systemStartTime) / 60000);
   const ramMb = (process.memoryUsage().heapUsed / 1024 / 1024).toFixed(1);
-  const bots = Array.from(botsMap.values()).map(b => b.toJSON());
+  const bots = Array.from(botsMap.values()).map((b) => b.toJSON());
   return { uptimeMin, ramMb, bots };
 }
 
@@ -1066,7 +1158,7 @@ app.post('/api/bots/:id/config', (req, res) => {
   if (proxy !== undefined) {
     instance.proxy = proxy.trim();
     instance.activeAutoProxy = '';
-    instance.needAutoProxy = false;
+    instance.preferDirectFallbackForBot2 = false;
   }
 
   if (host && host.trim()) {
@@ -1081,7 +1173,7 @@ app.post('/api/bots/:id/config', (req, res) => {
     }
   }
 
-  instance.addErrorLog('CẤU HÌNH', `Đã lưu cấu hình [${instance.username}] (Proxy: ${instance.proxy || 'Tự động/Trực tiếp'}).`);
+  instance.addErrorLog('CẤU HÌNH', `Đã lưu cấu hình [${instance.username}] (Proxy: ${instance.proxy || (instance.isPrimaryBot ? 'Mặc định' : 'Auto Bot 2+')}).`);
   instance.isManualStopped = false;
   instance.reconnectStage = 1;
   instance.stage1Attempts = 0;
@@ -1339,7 +1431,7 @@ app.get('/', (req, res) => {
     <div class="modal-card">
       <h3 style="margin:0 0 12px; color:#38bdf8; font-size:1rem;">+ Thêm Tài Khoản Bot Mới</h3>
       <div class="form-2col">
-        <div><label>Tên Nhân Vật:</label><input type="text" id="new-user" placeholder="VD: _Zang_Clone"></div>
+        <div><label>Tên Nhân Vật:</label><input type="text" id="new-user" placeholder="VD: thiendia"></div>
         <div><label>Mật Khẩu (/l):</label><input type="password" id="new-pass" placeholder="Mật khẩu server"></div>
       </div>
       <div style="margin-bottom:8px;">
@@ -1347,7 +1439,7 @@ app.get('/', (req, res) => {
         <input type="text" id="new-host" value="vangioinetwork.xyz" placeholder="VD: vangioinetwork.xyz">
       </div>
       <div style="margin-bottom:14px;">
-        <label>SOCKS5 Proxy (Bỏ trống = Tự động tìm proxy riêng cho Bot 2+):</label>
+        <label>SOCKS5 Proxy (Bỏ trống = Bot 1 mặc định, Bot 2+ tự dò đa hướng):</label>
         <input type="text" id="new-proxy" placeholder="VD: ip:port hoặc user:pass@ip:port">
       </div>
       <div style="display:flex; gap:8px; justify-content:flex-end;">
@@ -1762,7 +1854,7 @@ app.get('/', (req, res) => {
                 <input type="text" id="cfg-host-\${b.id}" value="\${b.host}\${b.port !== 25565 ? ':' + b.port : ''}">
               </div>
               <div style="margin-bottom:10px;">
-                <label>SOCKS5 Proxy IP (Để trống = Tự động đổi proxy nếu trùng IP):</label>
+                <label>SOCKS5 Proxy IP (Để trống = Bot 1 mặc định, Bot 2+ tự dò đa hướng):</label>
                 <input type="text" id="cfg-proxy-\${b.id}" value="\${b.proxy}" placeholder="ip:port hoặc user:pass@ip:port">
               </div>
               <button class="act-btn btn-primary" style="width:100%;" onclick="saveConfig(\${b.id})">Lưu & Kết Nối Lại</button>
@@ -1781,7 +1873,7 @@ app.get('/', (req, res) => {
       document.getElementById('dot-' + b.id).className = 'dot-status dot-' + b.statusType;
       document.getElementById('wtitle-' + b.id).textContent = \`\${b.username} — \${b.statusText}\`;
       document.getElementById('tele-srv-' + b.id).textContent = \`\${b.host}:\${b.port}\`;
-      document.getElementById('tele-prx-' + b.id).textContent = b.effectiveProxy || b.proxy || 'Trực tiếp (Render IP)';
+      document.getElementById('tele-prx-' + b.id).textContent = b.effectiveProxy || b.proxy || 'Mặc định';
       document.getElementById('tele-pos-' + b.id).textContent = \`\${b.currentPing}ms | \${b.currentCoords}\`;
       document.getElementById('tele-item-' + b.id).textContent = b.heldItem;
 
