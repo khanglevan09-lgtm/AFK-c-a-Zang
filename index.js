@@ -73,12 +73,11 @@ function parseProxyString(raw) {
 class Socks5ProxyManager {
   constructor() {
     this.candidates = [];
-    this.badProxies = new Map(); // proxyRaw -> timestamp hết hạn blacklist
-    this.assignedByBot = new Map(); // botId -> proxyRaw
+    this.badProxies = new Map();
+    this.assignedByBot = new Map();
     this.lastFetchTime = 0;
     this.isFetching = false;
 
-    // Nạp danh sách khởi tạo từ ENV (nếu có) + danh sách dự phòng
     const envList = (process.env.BOT_PROXY_LIST || '')
       .split(/[\n,;]+/)
       .map(s => s.trim())
@@ -160,7 +159,6 @@ class Socks5ProxyManager {
     }
   }
 
-  // Kiểm tra nhanh proxy có mở cổng TCP & phản hồi SOCKS5 hay không
   probeProxy(proxyObj, timeoutMs = 3500) {
     return new Promise((resolve) => {
       if (!proxyObj) return resolve(false);
@@ -177,7 +175,6 @@ class Socks5ProxyManager {
       sock.setTimeout(timeoutMs);
 
       sock.on('connect', () => {
-        // Gửi SOCKS5 greeting: ver 5, 1 method (0x00 no auth)
         try {
           sock.write(Buffer.from([0x05, 0x01, 0x00]));
         } catch (e) {
@@ -199,7 +196,6 @@ class Socks5ProxyManager {
     });
   }
 
-  // Lấy 1 proxy khả dụng cho bot (ưu tiên giữ proxy hiện tại nếu chưa bị đánh dấu lỗi)
   async getProxyForBot(botId, forceRotate = false) {
     await this.refreshPublicSocks5IfNeeded();
 
@@ -208,7 +204,6 @@ class Socks5ProxyManager {
       return currentAssigned;
     }
 
-    // Tránh gán trùng proxy đang được bot khác dùng nếu còn lựa chọn khác
     const usedByOthers = new Set();
     for (const [otherId, pRaw] of this.assignedByBot.entries()) {
       if (otherId !== botId && pRaw) usedByOthers.add(pRaw);
@@ -220,7 +215,6 @@ class Socks5ProxyManager {
       ...available.filter(c => usedByOthers.has(c.raw))
     ];
 
-    // Thử probe tối đa 10 ứng viên để chọn proxy phản hồi nhanh
     const sample = preferred.slice(0, 10);
     for (const cand of sample) {
       const alive = await this.probeProxy(cand, 3200);
@@ -232,7 +226,6 @@ class Socks5ProxyManager {
       }
     }
 
-    // Nếu probe đều timeout (do mạng chặn probe), fallback sang 1 proxy chưa bị blacklist
     if (available.length > 0) {
       const fallback = available[botId % available.length];
       this.assignedByBot.set(botId, fallback.raw);
@@ -283,17 +276,17 @@ class BotInstance {
     this.statusText = 'KHỞI TẠO';
     this.statusType = 'off';
 
-    // Reconnect 3 tầng
     this.reconnectStage = 1;
     this.stage1Attempts = 0;
     this.stage2Attempts = 0;
     this.disconnectStartTime = null;
     this.nextActionTimestamp = 0;
 
-    // Hàng đợi ưu tiên: Chat thủ công đi trước, Auto đi sau
     this.priorityQueue = [];
     this.autoQueue = [];
     this.isProcessingQueue = false;
+    this._lastErrorSignature = '';
+    this._lastErrorTime = 0;
 
     this.timers = {
       reconnect: null,
@@ -333,10 +326,20 @@ class BotInstance {
   }
 
   addErrorLog(type, details, extra = {}) {
+    const detailStr = String(details);
+    const sig = `${type}|${detailStr}`;
+    const now = Date.now();
+    // Chống ghi đè lặp cùng 1 lỗi trong vòng 1 giây
+    if (sig === this._lastErrorSignature && now - this._lastErrorTime < 1000) {
+      return;
+    }
+    this._lastErrorSignature = sig;
+    this._lastErrorTime = now;
+
     this.errorLogs.unshift({
       time: getVNTime(),
       type,
-      details: String(details),
+      details: detailStr,
       bot: this.username,
       target: `${this.host}:${this.port}`,
       proxy: this.proxy || 'Trực tiếp (Render IP)',
@@ -560,7 +563,6 @@ class BotInstance {
     this.statusType = 'off';
     this.statusText = `ĐANG KẾT NỐI (Tầng ${this.reconnectStage})...`;
 
-    // Tự động cấp SOCKS5 Proxy cho Bot 2 trở đi nếu bật autoProxyEnabled hoặc không điền tay
     if (this.autoProxyEnabled && (!this.proxy || forceRotateProxy)) {
       const picked = await proxyManager.getProxyForBot(this.id, forceRotateProxy);
       if (picked) {
@@ -644,7 +646,8 @@ class BotInstance {
       if (this.bot._client) {
         this.bot._client.setMaxListeners(0);
         this.bot._client.on('error', (err) => {
-          this.addErrorLog('Socket Error', `${err.message || 'Lỗi TCP'} (code=${err.code || 'NONE'})`);
+          const msg = `${err.message || 'Lỗi TCP'} (code=${err.code || 'NONE'})`;
+          this.addErrorLog('Socket Error', msg);
         });
       }
     } catch (err) {
@@ -764,10 +767,6 @@ class BotInstance {
       this.addErrorLog('Ngắt Kết Nối', `Lý do: ${reason || 'Socket đóng'}`);
       this.handleReconnect(reason);
     });
-
-    this.bot.on('error', (err) => {
-      this.addErrorLog('Client Error', `${err.message || String(err)} (code=${err.code || 'NONE'})`);
-    });
   }
 
   handleReconnect(reason = '') {
@@ -798,7 +797,6 @@ class BotInstance {
                            reasonLower.includes('time out') ||
                            isNetworkOrProxyDrop;
 
-    // TẦNG 3: Cứ mỗi 2 phút không thể kết nối -> Tắt bot 2p, sau 2p bật lại (giữ nguyên setting)
     if (elapsedSinceDisconnect >= 120000 || (this.reconnectStage === 2 && this.stage2Attempts >= 2)) {
       this.reconnectStage = 3;
       this.statusType = 'sleep';
@@ -820,7 +818,6 @@ class BotInstance {
       return;
     }
 
-    // TẦNG 2: Chờ 48s vượt ngưỡng kẹt packet 45s
     if (isSessionStuck || this.stage1Attempts >= 3) {
       this.reconnectStage = 2;
       this.stage2Attempts++;
@@ -837,7 +834,6 @@ class BotInstance {
       return;
     }
 
-    // TẦNG 1: Thử lại nhanh (8s - 15s)
     this.reconnectStage = 1;
     this.stage1Attempts++;
     const waitMs = 8000 + (this.stage1Attempts * 2500);
@@ -905,7 +901,7 @@ function initDefaultBot() {
     host: h,
     port: p,
     proxy: process.env.BOT_PROXY || '',
-    autoProxyEnabled: false // Bot 1 ưu tiên trực tiếp (hoặc theo BOT_PROXY nếu có)
+    autoProxyEnabled: false
   });
   botsMap.set(firstBot.id, firstBot);
   firstBot.connect(false);
