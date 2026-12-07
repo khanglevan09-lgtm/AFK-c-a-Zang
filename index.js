@@ -17,6 +17,7 @@ const systemStartTime = Date.now();
 const botsMap = new Map();
 let botIdCounter = 1;
 let lastJoinDispatchTime = 0;
+let lastCommandDispatchTime = 0;
 
 function getVNTime() {
   return new Date().toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
@@ -69,7 +70,7 @@ function parseProxyString(raw) {
   };
 }
 
-// Phân giải SRV + A/AAAA để tránh lỗi ECONNREFUSED do sai port SRV
+// Phân giải SRV để lấy đúng host/port server Minecraft
 async function resolveMinecraftEndpoint(host, portNum) {
   const cleanHost = (host || '').trim();
   const fallbackPort = parseInt(portNum, 10) || 25565;
@@ -83,31 +84,27 @@ async function resolveMinecraftEndpoint(host, portNum) {
         const best = srvRecords[0];
         return {
           host: best.name.replace(/\.$/, ''),
-          port: parseInt(best.port, 10) || fallbackPort,
-          viaSrv: true
+          port: parseInt(best.port, 10) || fallbackPort
         };
       }
-    } catch (e) {
-      // Không có bản ghi SRV thì dùng host/port trực tiếp
-    }
+    } catch (e) {}
   }
 
   return {
     host: cleanHost,
-    port: fallbackPort,
-    viaSrv: false
+    port: fallbackPort
   };
 }
 
 // ============================================================================
-// LỚP QUẢN LÝ TỪNG BOT ĐỘC LẬP
+// LỚP QUẢN LÝ TỪNG BOT ĐỘC LẬP (TỐI ƯU EVENT LOOP & GIẢM NHẢY PING)
 // ============================================================================
 class BotInstance {
   constructor(id, config = {}) {
     this.id = id;
     this.username = config.username || `Bot_${id}`;
     this.password = config.password || 'YourPasswordHere';
-    this.host = config.host || 'mc.example.com';
+    this.host = config.host || 'vangioinetwork.xyz';
     this.port = parseInt(config.port, 10) || 25565;
     this.proxy = config.proxy || '';
 
@@ -124,8 +121,8 @@ class BotInstance {
       fightSkill3: false
     };
 
-    this.attackLeftIntervalMs = 500;
-    this.attackRightIntervalMs = 500;
+    this.attackLeftIntervalMs = 800;
+    this.attackRightIntervalMs = 800;
     this.hotbarEnabled = [false, false, false, false, false, false, false, false, false];
     this.hotbarHoldDurationSec = 5;
     this.currentHotbarCycleIndex = 0;
@@ -153,7 +150,7 @@ class BotInstance {
       reconnect: null,
       sleep2Min: null,
       action: null,
-      ramGc: null,
+      entityTrim: null,
       posCheck: null,
       watchdog: null,
       ping: null,
@@ -167,7 +164,7 @@ class BotInstance {
     this.intervals = {
       attackLeft: null,
       attackRight: null,
-      skillMaster10s: null,
+      skillMaster: null,
       hotbar: null
     };
 
@@ -184,14 +181,14 @@ class BotInstance {
 
   addChatLog(msg) {
     this.chatLogs.unshift(`[${getVNTime()}] ${msg}`);
-    if (this.chatLogs.length > 40) this.chatLogs.pop();
+    if (this.chatLogs.length > 35) this.chatLogs.pop();
   }
 
   addErrorLog(type, details, extra = {}) {
     const detailStr = String(details);
     const sig = `${type}|${detailStr}`;
     const now = Date.now();
-    if (sig === this._lastErrorSignature && now - this._lastErrorTime < 1000) {
+    if (sig === this._lastErrorSignature && now - this._lastErrorTime < 1200) {
       return;
     }
     this._lastErrorSignature = sig;
@@ -206,7 +203,7 @@ class BotInstance {
       proxy: this.proxy || 'Trực tiếp (Render IP)',
       stage: extra.stage !== undefined ? extra.stage : this.reconnectStage
     });
-    if (this.errorLogs.length > 40) this.errorLogs.pop();
+    if (this.errorLogs.length > 35) this.errorLogs.pop();
   }
 
   addMentionLog(msg) {
@@ -229,8 +226,10 @@ class BotInstance {
 
     if (!isSystemAuto) {
       this.priorityQueue.push(cleanMsg);
-    } else if (this.autoQueue.length < 6) {
-      this.autoQueue.push(cleanMsg);
+    } else if (this.autoQueue.length < 4) {
+      if (!this.autoQueue.includes(cleanMsg)) {
+        this.autoQueue.push(cleanMsg);
+      }
     }
     this.processCommandQueue();
   }
@@ -252,22 +251,27 @@ class BotInstance {
     if (!nextMsg) return;
 
     this.isProcessingQueue = true;
-    if (this.bot && this.bot._client && this.bot._client.state === 'play' && !this.isManualStopped) {
-      try {
-        this.bot.chat(nextMsg);
-        if (isManual) {
-          this.addChatLog(`[ADMIN]: ${nextMsg}`);
-        }
-      } catch (e) {
-        this.addErrorLog('Lỗi Gửi Lệnh', e.message);
-      }
-    }
 
-    const gap = isManual ? 150 : 400;
+    // Giãn nhịp gửi lệnh giữa tất cả bot để tránh dồn packet làm tăng ping
+    const now = Date.now();
+    const globalMinGap = isManual ? 250 : 900;
+    const waitMs = Math.max(isManual ? 150 : 550, lastCommandDispatchTime + globalMinGap - now);
+    lastCommandDispatchTime = now + waitMs;
+
     this.timers.queue = setTimeout(() => {
       this.isProcessingQueue = false;
+      if (this.bot && this.bot._client && this.bot._client.state === 'play' && !this.isManualStopped) {
+        try {
+          this.bot.chat(nextMsg);
+          if (isManual) {
+            this.addChatLog(`[ADMIN]: ${nextMsg}`);
+          }
+        } catch (e) {
+          this.addErrorLog('Lỗi Gửi Lệnh', e.message);
+        }
+      }
       this.processCommandQueue();
-    }, gap);
+    }, waitMs);
   }
 
   syncSneakState() {
@@ -295,19 +299,21 @@ class BotInstance {
     this.syncSneakState();
 
     if (this.toggles.attackLeft) {
+      const safeLeft = Math.max(450, this.attackLeftIntervalMs);
       this.intervals.attackLeft = setInterval(() => {
         if (this.bot && this.bot.entity && this.bot._client?.state === 'play' && !this.isManualStopped) {
           try { this.bot.swingArm('right'); } catch (e) {}
         }
-      }, this.attackLeftIntervalMs);
+      }, safeLeft);
     }
 
     if (this.toggles.attackRight) {
+      const safeRight = Math.max(450, this.attackRightIntervalMs);
       this.intervals.attackRight = setInterval(() => {
         if (this.bot && this.bot.entity && this.bot._client?.state === 'play' && !this.isManualStopped) {
           try { this.bot.activateItem(); } catch (e) {}
         }
-      }, this.attackRightIntervalMs);
+      }, safeRight);
     }
 
     const hasAnySkill =
@@ -315,7 +321,9 @@ class BotInstance {
       this.toggles.fightSkill1 || this.toggles.fightSkill2 || this.toggles.fightSkill3;
 
     if (hasAnySkill) {
-      this.intervals.skillMaster10s = setInterval(() => {
+      // Lệch pha theo botId để các bot không spam skill cùng một tích tắc
+      const skillIntervalMs = 12000 + ((this.id - 1) * 1500);
+      this.intervals.skillMaster = setInterval(() => {
         if (!this.bot || this.bot._client?.state !== 'play' || this.isManualStopped) return;
         if (this.toggles.skill1) this.enqueueChat('/kinang_1', true);
         if (this.toggles.skill2) this.enqueueChat('/kinang_2', true);
@@ -323,7 +331,7 @@ class BotInstance {
         if (this.toggles.fightSkill1) this.enqueueChat('/fightingskill_1', true);
         if (this.toggles.fightSkill2) this.enqueueChat('/fightingskill_2', true);
         if (this.toggles.fightSkill3) this.enqueueChat('/fightingskill_3', true);
-      }, 10000);
+      }, skillIntervalMs);
     }
 
     const activeSlots = this.hotbarEnabled.map((enabled, idx) => enabled ? idx : -1).filter(idx => idx !== -1);
@@ -348,7 +356,7 @@ class BotInstance {
     this.currentPing = 0;
     this.highPingCount = 0;
 
-    const timerKeysToClear = ['action', 'ramGc', 'posCheck', 'watchdog', 'ping', 'login1', 'login2', 'respawn', 'queue', 'stagger'];
+    const timerKeysToClear = ['action', 'entityTrim', 'posCheck', 'watchdog', 'ping', 'login1', 'login2', 'respawn', 'queue', 'stagger'];
     timerKeysToClear.forEach(k => {
       if (this.timers[k]) {
         clearTimeout(this.timers[k]);
@@ -367,10 +375,6 @@ class BotInstance {
         this.bot.end();
       } catch (e) {}
       this.bot = null;
-    }
-
-    if (global.gc) {
-      try { global.gc(); } catch (e) {}
     }
   }
 
@@ -396,7 +400,7 @@ class BotInstance {
       this.syncSneakState();
     } catch (e) {}
 
-    this.timers.action = setTimeout(() => this.scheduleNextAction(), 15000);
+    this.timers.action = setTimeout(() => this.scheduleNextAction(), 25000);
   }
 
   executeActiveFeaturesOnSpawn() {
@@ -425,9 +429,9 @@ class BotInstance {
     this.statusType = 'off';
     this.statusText = `ĐANG KẾT NỐI (Tầng ${this.reconnectStage})...`;
 
-    // Giãn nhịp khi chạy nhiều bot để tránh nghẽn băng thông / tăng ping đột biến
+    // Giãn cách giữa các lượt kết nối bot để không làm nghẽn băng thông / CPU lúc vào game
     const now = Date.now();
-    const minGap = 2500;
+    const minGap = 3500;
     const waitStagger = Math.max(0, lastJoinDispatchTime + minGap - now);
     lastJoinDispatchTime = now + waitStagger;
 
@@ -446,9 +450,10 @@ class BotInstance {
       port: endpoint.port,
       username: this.username,
       hideErrors: true,
-      checkTimeoutInterval: 50 * 1000,
+      checkTimeoutInterval: 45 * 1000,
       keepAlive: true,
-      physicsEnabled: true,
+      // Tắt physics loop nặng để giảm tải CPU/event loop khi chạy nhiều bot
+      physicsEnabled: false,
       viewDistance: 'tiny',
       plugins: {
         bed: false,
@@ -509,10 +514,10 @@ class BotInstance {
 
     try {
       this.bot = mineflayer.createBot(options);
-      this.bot.setMaxListeners(0);
+      this.bot.setMaxListeners(25);
 
       if (this.bot._client) {
-        this.bot._client.setMaxListeners(0);
+        this.bot._client.setMaxListeners(25);
         this.bot._client.on('error', (err) => {
           const msg = `${err.message || 'Lỗi TCP'} (code=${err.code || 'NONE'})`;
           this.addErrorLog('Socket Error', msg);
@@ -537,7 +542,7 @@ class BotInstance {
 
       if (this.isFirstSpawn) {
         this.isFirstSpawn = false;
-        const extraDelay = (this.id - 1) * 900;
+        const extraDelay = (this.id - 1) * 1800;
 
         this.timers.login1 = setTimeout(() => {
           if (this.bot && this.bot._client && !this.isManualStopped) {
@@ -552,27 +557,31 @@ class BotInstance {
           }
         }, 5500 + extraDelay);
 
-        this.timers.ramGc = setInterval(() => {
-          if (this.bot && this.bot.entities) {
-            const myPos = this.bot.entity ? this.bot.entity.position : null;
-            Object.keys(this.bot.entities).forEach(id => {
-              const ent = this.bot.entities[id];
-              if (!ent || !myPos || (ent.position && ent.position.distanceTo(myPos) > 6) || ent.id !== this.bot.entity?.id) {
-                delete this.bot.entities[id];
-              }
-            });
+        // Xóa bớt entity quanh bot để giảm tải bộ nhớ và duyệt object
+        this.timers.entityTrim = setInterval(() => {
+          if (!this.bot || !this.bot.entities || !this.bot.entity) return;
+          const myId = this.bot.entity.id;
+          const myPos = this.bot.entity.position;
+          const keys = Object.keys(this.bot.entities);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const ent = this.bot.entities[k];
+            if (!ent || ent.id === myId) continue;
+            if (!myPos || !ent.position || ent.position.distanceTo(myPos) > 3) {
+              delete this.bot.entities[k];
+            }
           }
-        }, 25000);
+        }, 20000);
 
-        // Theo dõi ping: nếu ping > 1800ms liên tiếp 8 lần (~40s) thì làm mới socket để tránh nghẽn/rớt
+        // Giám sát ping: nếu ping > 2200ms liên tiếp 10 lần (~50s) mới reset socket (tránh reset nhầm khi giật tạm thời)
         this.timers.ping = setInterval(() => {
           if (this.bot && this.bot.player) {
             const p = this.bot.player.ping || 0;
             this.currentPing = p;
-            if (p > 1800) {
+            if (p > 2200) {
               this.highPingCount += 1;
-              if (this.highPingCount >= 8) {
-                this.addErrorLog('Ping Cao Kéo Dài', `Ping ${p}ms kéo dài, đang làm mới socket...`);
+              if (this.highPingCount >= 10) {
+                this.addErrorLog('Ping Cao Kéo Dài', `Ping ${p}ms kéo dài, đang làm mới kết nối...`);
                 this.handleReconnect('high_ping_reset');
               }
             } else {
@@ -586,16 +595,16 @@ class BotInstance {
             const pos = this.bot.entity.position;
             this.currentCoords = `X:${pos.x.toFixed(0)} Y:${pos.y.toFixed(0)} Z:${pos.z.toFixed(0)}`;
           }
-        }, 6000);
+        }, 10000);
 
         this.timers.watchdog = setInterval(() => {
           if (!this.bot || this.isManualStopped) return;
-          if (Date.now() - this.lastActionTime > 25000) this.scheduleNextAction();
+          if (Date.now() - this.lastActionTime > 35000) this.scheduleNextAction();
 
           if (this.bot.time) {
             if (this.bot.time.age === this.lastTimeAge) {
-              if (Date.now() - this.lastTimeAgeUpdate > 35000) {
-                this.addErrorLog('Watchdog', 'Kẹt packet > 35s. Đang ngắt kết nối...');
+              if (Date.now() - this.lastTimeAgeUpdate > 45000) {
+                this.addErrorLog('Watchdog', 'Kẹt packet > 45s. Đang ngắt kết nối...');
                 this.handleReconnect('Kẹt packet');
               }
             } else {
@@ -603,7 +612,7 @@ class BotInstance {
               this.lastTimeAgeUpdate = Date.now();
             }
           }
-        }, 12000);
+        }, 15000);
       }
     });
 
@@ -709,7 +718,7 @@ class BotInstance {
 
     this.reconnectStage = 1;
     this.stage1Attempts++;
-    const waitMs = 8000 + (this.stage1Attempts * 2500);
+    const waitMs = 9000 + (this.stage1Attempts * 3000);
     this.statusType = 'off';
     this.statusText = `TẦNG 1: THỬ LẠI (${Math.round(waitMs / 1000)}s)`;
     this.nextActionTimestamp = Date.now() + waitMs;
@@ -750,12 +759,6 @@ class BotInstance {
     };
   }
 }
-
-setInterval(() => {
-  if (global.gc) {
-    try { global.gc(); } catch (e) {}
-  }
-}, 30000);
 
 function initDefaultBot() {
   const hostRaw = process.env.BOT_HOST || 'vangioinetwork.xyz';
@@ -908,8 +911,8 @@ app.post('/api/bots/:id/click-speed', (req, res) => {
   if (!instance) return res.status(404).json({ error: 'Not found' });
   const left = parseFloat(req.body.leftSpeed);
   const right = parseFloat(req.body.rightSpeed);
-  if (!isNaN(left) && left >= 0.1) instance.attackLeftIntervalMs = Math.round(left * 1000);
-  if (!isNaN(right) && right >= 0.1) instance.attackRightIntervalMs = Math.round(right * 1000);
+  if (!isNaN(left) && left >= 0.4) instance.attackLeftIntervalMs = Math.round(left * 1000);
+  if (!isNaN(right) && right >= 0.4) instance.attackRightIntervalMs = Math.round(right * 1000);
   instance.restartLoops();
   res.json({ ok: true, state: buildFullState() });
 });
@@ -1445,7 +1448,7 @@ app.get('/', (req, res) => {
             </div>
 
             <div class="section-box">
-              <div class="section-title">Kỹ Năng Cơ Bản (Lặp 10s)</div>
+              <div class="section-title">Kỹ Năng Cơ Bản (Lặp 12s+)</div>
               <div class="btn-grid">
                 <button class="act-btn" id="btn-sk1-\${b.id}" onclick="toggleFeature(\${b.id}, 'skill1')"></button>
                 <button class="act-btn" id="btn-sk2-\${b.id}" onclick="toggleFeature(\${b.id}, 'skill2')"></button>
@@ -1454,7 +1457,7 @@ app.get('/', (req, res) => {
             </div>
 
             <div class="section-box">
-              <div class="section-title">Fighting Skill Tự Động (/fightingskill_1..3 — Lặp 10s)</div>
+              <div class="section-title">Fighting Skill Tự Động (/fightingskill_1..3 — Lặp 12s+)</div>
               <div class="btn-grid">
                 <button class="act-btn" id="btn-fsk1-\${b.id}" onclick="toggleFeature(\${b.id}, 'fightSkill1')"></button>
                 <button class="act-btn" id="btn-fsk2-\${b.id}" onclick="toggleFeature(\${b.id}, 'fightSkill2')"></button>
@@ -1471,8 +1474,8 @@ app.get('/', (req, res) => {
                 <button class="act-btn" id="btn-ar-\${b.id}" onclick="toggleFeature(\${b.id}, 'attackRight')"></button>
               </div>
               <div class="form-2col">
-                <div><label>Tốc độ Trái (giây):</label><input type="number" step="0.1" min="0.1" id="spd-l-\${b.id}" value="\${(b.attackLeftIntervalMs/1000).toFixed(1)}"></div>
-                <div><label>Tốc độ Phải (giây):</label><input type="number" step="0.1" min="0.1" id="spd-r-\${b.id}" value="\${(b.attackRightIntervalMs/1000).toFixed(1)}"></div>
+                <div><label>Tốc độ Trái (giây, tối thiểu 0.4):</label><input type="number" step="0.1" min="0.4" id="spd-l-\${b.id}" value="\${(b.attackLeftIntervalMs/1000).toFixed(1)}"></div>
+                <div><label>Tốc độ Phải (giây, tối thiểu 0.4):</label><input type="number" step="0.1" min="0.4" id="spd-r-\${b.id}" value="\${(b.attackRightIntervalMs/1000).toFixed(1)}"></div>
               </div>
               <button class="act-btn btn-primary" style="width:100%;" onclick="saveClickSpeed(\${b.id})">Lưu Tốc Độ Click</button>
             </div>
@@ -1597,7 +1600,7 @@ app.get('/', (req, res) => {
     }
 
     fetchState();
-    setInterval(fetchState, 2000);
+    setInterval(fetchState, 3000);
   </script>
 </body>
 </html>
