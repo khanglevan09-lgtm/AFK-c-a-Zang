@@ -23,6 +23,19 @@ function getVNTime() {
   return new Date().toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
 }
 
+function isIgnorableSocketError(err) {
+  const code = err && err.code;
+  const msg = String((err && err.message) || '').toLowerCase();
+  return (
+    code === 'EPIPE' ||
+    code === 'ECONNRESET' ||
+    code === 'ERR_STREAM_WRITE_AFTER_END' ||
+    msg.includes('epipe') ||
+    msg.includes('econnreset') ||
+    msg.includes('socket closed')
+  );
+}
+
 function parseProxyString(raw) {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -180,7 +193,9 @@ class BotInstance {
   }
 
   addChatLog(msg) {
-    this.chatLogs.unshift(`[${getVNTime()}] ${msg}`);
+    const clean = String(msg || '').trim();
+    if (!clean) return;
+    this.chatLogs.unshift(`[${getVNTime()}] ${clean}`);
     if (this.chatLogs.length > 35) this.chatLogs.pop();
   }
 
@@ -252,7 +267,6 @@ class BotInstance {
 
     this.isProcessingQueue = true;
 
-    // Giãn nhịp gửi lệnh giữa tất cả bot để tránh dồn packet làm tăng ping
     const now = Date.now();
     const globalMinGap = isManual ? 250 : 900;
     const waitMs = Math.max(isManual ? 150 : 550, lastCommandDispatchTime + globalMinGap - now);
@@ -263,11 +277,10 @@ class BotInstance {
       if (this.bot && this.bot._client && this.bot._client.state === 'play' && !this.isManualStopped) {
         try {
           this.bot.chat(nextMsg);
-          if (isManual) {
-            this.addChatLog(`[ADMIN]: ${nextMsg}`);
-          }
         } catch (e) {
-          this.addErrorLog('Lỗi Gửi Lệnh', e.message);
+          if (!isIgnorableSocketError(e)) {
+            this.addErrorLog('Lỗi Gửi Lệnh', e.message);
+          }
         }
       }
       this.processCommandQueue();
@@ -321,7 +334,6 @@ class BotInstance {
       this.toggles.fightSkill1 || this.toggles.fightSkill2 || this.toggles.fightSkill3;
 
     if (hasAnySkill) {
-      // Lệch pha theo botId để các bot không spam skill cùng một tích tắc
       const skillIntervalMs = 12000 + ((this.id - 1) * 1500);
       this.intervals.skillMaster = setInterval(() => {
         if (!this.bot || this.bot._client?.state !== 'play' || this.isManualStopped) return;
@@ -369,7 +381,9 @@ class BotInstance {
       try {
         this.bot.removeAllListeners();
         if (this.bot._client) {
-          this.bot._client.removeAllListeners();
+          this.bot._client.on('error', () => {});
+          this.bot._client.removeAllListeners('kicked');
+          this.bot._client.removeAllListeners('end');
           this.bot._client.end();
         }
         this.bot.end();
@@ -429,7 +443,6 @@ class BotInstance {
     this.statusType = 'off';
     this.statusText = `ĐANG KẾT NỐI (Tầng ${this.reconnectStage})...`;
 
-    // Giãn cách giữa các lượt kết nối bot để không làm nghẽn băng thông / CPU lúc vào game
     const now = Date.now();
     const minGap = 3500;
     const waitStagger = Math.max(0, lastJoinDispatchTime + minGap - now);
@@ -445,6 +458,17 @@ class BotInstance {
     const endpoint = await resolveMinecraftEndpoint(this.host, this.port);
     const parsedProxy = parseProxyString(this.proxy);
 
+    const attachSocketGuards = (sock) => {
+      if (!sock) return;
+      sock.setNoDelay(true);
+      sock.setKeepAlive(true, 10000);
+      sock.on('error', (err) => {
+        if (!isIgnorableSocketError(err)) {
+          this.addErrorLog('Socket Error', `${err.message || 'Lỗi TCP'} (code=${err.code || 'NONE'})`);
+        }
+      });
+    };
+
     const options = {
       host: endpoint.host,
       port: endpoint.port,
@@ -452,7 +476,6 @@ class BotInstance {
       hideErrors: true,
       checkTimeoutInterval: 45 * 1000,
       keepAlive: true,
-      // Tắt physics loop nặng để giảm tải CPU/event loop khi chạy nhiều bot
       physicsEnabled: false,
       viewDistance: 'tiny',
       plugins: {
@@ -485,14 +508,13 @@ class BotInstance {
           timeout: 12000
         }, (err, info) => {
           if (err) {
-            this.addErrorLog('Proxy Error', `${err.message} (code=${err.code || 'NONE'})`);
+            if (!isIgnorableSocketError(err)) {
+              this.addErrorLog('Proxy Error', `${err.message} (code=${err.code || 'NONE'})`);
+            }
             client.emit('error', err);
             return;
           }
-          if (info.socket) {
-            info.socket.setNoDelay(true);
-            info.socket.setKeepAlive(true, 10000);
-          }
+          attachSocketGuards(info.socket);
           client.setSocket(info.socket);
           client.emit('connect');
         });
@@ -500,14 +522,10 @@ class BotInstance {
     } else {
       options.connect = (client) => {
         const socket = net.connect({ host: endpoint.host, port: endpoint.port });
-        socket.setNoDelay(true);
-        socket.setKeepAlive(true, 10000);
+        attachSocketGuards(socket);
         socket.on('connect', () => {
           client.setSocket(socket);
           client.emit('connect');
-        });
-        socket.on('error', (err) => {
-          client.emit('error', err);
         });
       };
     }
@@ -519,6 +537,7 @@ class BotInstance {
       if (this.bot._client) {
         this.bot._client.setMaxListeners(25);
         this.bot._client.on('error', (err) => {
+          if (isIgnorableSocketError(err)) return;
           const msg = `${err.message || 'Lỗi TCP'} (code=${err.code || 'NONE'})`;
           this.addErrorLog('Socket Error', msg);
         });
@@ -538,7 +557,6 @@ class BotInstance {
       this.disconnectStartTime = null;
       this.nextActionTimestamp = 0;
       this.highPingCount = 0;
-      this.addChatLog(`Đã vào server ổn định! (${this.proxy || 'Trực tiếp'})`);
 
       if (this.isFirstSpawn) {
         this.isFirstSpawn = false;
@@ -557,7 +575,6 @@ class BotInstance {
           }
         }, 5500 + extraDelay);
 
-        // Xóa bớt entity quanh bot để giảm tải bộ nhớ và duyệt object
         this.timers.entityTrim = setInterval(() => {
           if (!this.bot || !this.bot.entities || !this.bot.entity) return;
           const myId = this.bot.entity.id;
@@ -573,7 +590,6 @@ class BotInstance {
           }
         }, 20000);
 
-        // Giám sát ping: nếu ping > 2200ms liên tiếp 10 lần (~50s) mới reset socket (tránh reset nhầm khi giật tạm thời)
         this.timers.ping = setInterval(() => {
           if (this.bot && this.bot.player) {
             const p = this.bot.player.ping || 0;
@@ -617,7 +633,6 @@ class BotInstance {
     });
 
     this.bot.on('death', () => {
-      this.addChatLog('Bot tử vong! Đang hồi sinh...');
       this.timers.respawn = setTimeout(() => {
         if (this.bot && this.bot._client && !this.isManualStopped) {
           try { this.bot.respawn(); } catch (e) {}
@@ -654,8 +669,11 @@ class BotInstance {
     });
 
     this.bot.on('end', (reason) => {
-      this.addErrorLog('Ngắt Kết Nối', `Lý do: ${reason || 'Socket đóng'}`);
-      this.handleReconnect(reason);
+      const reasonStr = String(reason || 'Socket đóng');
+      if (!isIgnorableSocketError({ message: reasonStr })) {
+        this.addErrorLog('Ngắt Kết Nối', `Lý do: ${reasonStr}`);
+      }
+      this.handleReconnect(reasonStr);
     });
   }
 
@@ -671,13 +689,37 @@ class BotInstance {
 
     const elapsedSinceDisconnect = Date.now() - this.disconnectStartTime;
     const reasonLower = String(reason).toLowerCase();
-    const isSessionStuck = reasonLower.includes('đã có người') ||
-                           reasonLower.includes('already') ||
-                           reasonLower.includes('lưu dữ liệu') ||
-                           reasonLower.includes('packet') ||
-                           reasonLower.includes('time out') ||
-                           reasonLower.includes('socket') ||
-                           reasonLower.includes('econnreset');
+
+    const isDuplicateIpOrSession =
+      reasonLower.includes('đã có người') ||
+      reasonLower.includes('cùng ip') ||
+      reasonLower.includes('already');
+
+    if (isDuplicateIpOrSession) {
+      this.reconnectStage = 3;
+      const waitMs = 90000;
+      this.statusType = 'sleep';
+      this.statusText = 'TẦNG 3: TRÙNG IP / KẸT SESSION - NGHỈ 90S';
+      this.nextActionTimestamp = Date.now() + waitMs;
+      this.addErrorLog(
+        'Reconnect Tầng 3',
+        'Server báo trùng IP hoặc kẹt phiên. Chờ 90s trước khi thử lại (nên dùng SOCKS5 Proxy nếu vẫn bị)...',
+        { stage: 3 }
+      );
+
+      this.timers.reconnect = setTimeout(() => {
+        this.timers.reconnect = null;
+        this.connect();
+      }, waitMs);
+      return;
+    }
+
+    const isSessionStuck =
+      reasonLower.includes('lưu dữ liệu') ||
+      reasonLower.includes('packet') ||
+      reasonLower.includes('time out') ||
+      reasonLower.includes('socket') ||
+      reasonLower.includes('econnreset');
 
     if (elapsedSinceDisconnect >= 120000 || (this.reconnectStage === 2 && this.stage2Attempts >= 2)) {
       this.reconnectStage = 3;
@@ -867,7 +909,6 @@ app.post('/api/bots/:id/toggle/:feature', (req, res) => {
 
   instance.toggles[feat] = !instance.toggles[feat];
   const stateVal = instance.toggles[feat];
-  instance.addChatLog(`[CÀI ĐẶT] ${feat.toUpperCase()} ➔ ${stateVal ? 'BẬT' : 'TẮT'}`);
 
   if (instance.bot && instance.bot.entity && instance.bot._client?.state === 'play' && !instance.isManualStopped) {
     if (feat === 'thien') instance.enqueueChat('/thien', false);
@@ -901,7 +942,6 @@ app.post('/api/bots/:id/hotbar', (req, res) => {
   if (Array.isArray(slots) && slots.length === 9) {
     instance.hotbarEnabled = slots.map(Boolean);
   }
-  instance.addChatLog(`[HOTBAR] Cập nhật luân chuyển ô (${instance.hotbarHoldDurationSec}s)`);
   instance.restartLoops();
   res.json({ ok: true, state: buildFullState() });
 });
@@ -940,6 +980,7 @@ app.post('/api/bots/:id/clear-logs', (req, res) => {
   if (instance) {
     if (req.body.type === 'error') instance.errorLogs.length = 0;
     if (req.body.type === 'mention') instance.mentionLogs.length = 0;
+    if (req.body.type === 'chat') instance.chatLogs.length = 0;
   }
   res.json({ ok: true, state: buildFullState() });
 });
@@ -1498,7 +1539,10 @@ app.get('/', (req, res) => {
           </div>
 
           <div class="tab-pane" data-pane="logs">
-            <div class="section-title">Chat Server (Realtime)</div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <div class="section-title" style="margin:0;">Chat Server (Realtime)</div>
+              <button class="act-btn btn-off" style="padding:3px 8px; font-size:0.7rem;" onclick="clearLogs(\${b.id}, 'chat')">Xóa Chat</button>
+            </div>
             <div class="log-box" id="chat-log-\${b.id}"></div>
 
             <div style="display:flex; justify-content:space-between; align-items:center; margin:10px 0 6px;">
@@ -1610,6 +1654,7 @@ app.get('/', (req, res) => {
 app.listen(port, () => console.log(`[HTTP SERVER] _Zang_ running on port ${port}`));
 
 process.on('uncaughtException', (err) => {
+  if (isIgnorableSocketError(err)) return;
   console.error('[Uncaught Exception]', err.message);
 });
 
